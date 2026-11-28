@@ -1,5 +1,6 @@
 """Apply the student tokenizer in its pinned environment before provider serialization."""
 import json
+import os
 from pathlib import Path
 import subprocess
 from threading import Lock
@@ -8,12 +9,13 @@ from flockcue.recording.compact_receipts import compact_receipts
 
 
 class StudentContext:
-    def __init__(self, fallback_prompt_limit=None, *, compact=False):
+    def __init__(self, fallback_prompt_limit=None, *, compact=False, audit_prefix=False):
+        self.audit_prefix = audit_prefix
         self.compact = compact
         self.fallback_prompt_limit = fallback_prompt_limit
         root = Path(__file__).resolve().parents[1]
         self.worker = subprocess.Popen(
-            [str(root / "posttraining/.venv/bin/python"), "-m", "posttraining.trajectories.context_window"],
+            [os.environ.get("FLOCKCUE_CONTEXT_PYTHON", str(root / "posttraining/.venv/bin/python")), "-m", "posttraining.trajectories.context_window"],
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
         )
         self.lock = Lock()
@@ -47,4 +49,6 @@ class StudentContext:
         dropped = {i for i, _ in omitted}
         visible = [msg for i, msg in enumerate(messages) if i not in dropped]
         payload["messages"] = compact_receipts(visible) if self.compact else visible
+        if self.audit_prefix:
+            payload.setdefault("extra_headers", {})["X-Student-Expected-Prefix"] = window["ids_sha256"]
         return payload

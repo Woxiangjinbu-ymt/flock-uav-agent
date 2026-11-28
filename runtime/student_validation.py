@@ -56,6 +56,10 @@ SERIAL_CLOCK_SOURCES = "25036b6b2008128f61a55d962addd3829c531c406cf6194e8a8146eb
 SUPPLEMENT_INITIAL_CHECK_SOURCES = "6df668b83af8c1b970db6525b23b46c08795b691a7aff6421dce0457b5d53a93"
 
 
+# Same A60 path when the optional Raw v2 prefix audit and LoRA merge are disabled.
+RAW_V2_OPTIONAL_SOURCES = "870105e8e14f988ab95696dd8e2a67823269809e23c36dc4632ef8fd02f583fb"
+
+
 def build_plan(*, uncapped=True, context_tokens=MAX_CONTEXT, generation_tokens=MAX_GENERATION):
     if context_tokens not in EVALUATION_CONTEXTS or (not uncapped and context_tokens != MAX_CONTEXT):
         raise ValueError("Unsupported validation context window")
@@ -135,9 +139,9 @@ def candidate_plan(config, sources, uncapped=True, context_tokens=MAX_CONTEXT, g
             allowed.add(CONFIGURABLE_BUDGET_SOURCES)
     if uncapped:
         allowed.update((UNCAPPED_PILOT_SOURCES, COMPACT_PILOT_SOURCES, COMPACT_COLLECTION_SOURCES,
-                        SERIAL_CLOCK_SOURCES, SUPPLEMENT_INITIAL_CHECK_SOURCES))
+                        SERIAL_CLOCK_SOURCES, SUPPLEMENT_INITIAL_CHECK_SOURCES, RAW_V2_OPTIONAL_SOURCES))
     if context_tokens == FALLBACK_CONTEXT:
-        allowed = {COMPACT_PILOT_SOURCES, COMPACT_COLLECTION_SOURCES, SERIAL_CLOCK_SOURCES, SUPPLEMENT_INITIAL_CHECK_SOURCES}
+        allowed = {COMPACT_PILOT_SOURCES, COMPACT_COLLECTION_SOURCES, SERIAL_CLOCK_SOURCES, SUPPLEMENT_INITIAL_CHECK_SOURCES, RAW_V2_OPTIONAL_SOURCES}
     elif not uncapped:
         allowed.add(REFERENCE["deployment_sources_digest"])
     if digest not in allowed:
@@ -509,4 +513,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if sys.argv[1:2] == ["v2"]:
+        from .student_validation_v2 import main as v2_main
+        del sys.argv[1]
+        v2_main()
+    else:
+        main()

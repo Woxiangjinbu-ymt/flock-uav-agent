@@ -14,13 +14,14 @@ def _cuda():
 
 
 class TransformersModel:
-    def __init__(self, path, adapter_dir=None):
+    def __init__(self, path, adapter_dir=None, *, attention=None):
         from transformers import Qwen3_5ForCausalLM
         self.torch = _cuda()
         verify_weights(path)
         loaded, report = Qwen3_5ForCausalLM.from_pretrained(str(path), local_files_only=True, dtype=self.torch.bfloat16,
                                                 trust_remote_code=False, use_safetensors=True,
-                                                output_loading_info=True)
+                                                output_loading_info=True,
+                                                **({"attn_implementation": attention} if attention else {}))
         for field in ("missing_keys", "mismatched_keys", "error_msgs", "unexpected_keys"):
             problems = report[field]
             # The pinned 2B checkpoint also ships the vision tower and MTP.

@@ -181,6 +181,9 @@ def train(args):
         model_meta = json.loads(MODEL_MANIFEST.read_bytes())
         model_hash = verify_weights(args.model)
         samples, release, release_hash = read_release(torch, args.dataset, model_meta["revision"])
+        if (release.get("pack") == "raw" and release["files"][args.dataset.name]["sha256"]
+                == "25fa85bd02710debf301d50e9d6e3b7bbbb49f8cc7c4d085bc45b5732b53f926"):
+            raise ValueError("Use python -m posttraining.sft.v2 train --run RUN --model MODEL for the v2 Raw release")
         size = len(samples)
         order = sample_order(size, args.epochs, args.seed)
         updates = math.ceil(size / args.gradient_accumulation) * args.epochs
@@ -372,4 +375,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if sys.argv[1:2] == ["v2"]:
+        from posttraining.sft.v2.__main__ import main as v2_main
+        del sys.argv[1]
+        v2_main()
+    else:
+        main()

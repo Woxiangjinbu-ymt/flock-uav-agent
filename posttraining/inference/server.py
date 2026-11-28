@@ -24,9 +24,10 @@ def rejection(code):
 
 class Student:
     def __init__(self, model_path, adapter_dir, log, context_tokens=MAX_CONTEXT,
-                 generation_tokens=MAX_GENERATION):
+                 generation_tokens=MAX_GENERATION, *, v2=False):
+        self.v2 = v2
         self.tokenizer = adapter.load_tokenizer(model_path)
-        self.engine = TransformersModel(model_path, adapter_dir)
+        self.engine = TransformersModel(model_path, adapter_dir, **({"attention": "sdpa"} if v2 else {}))
         self.name = "qwen35-2b-sft" if adapter_dir else "qwen35-2b-base"
         base_revision = json.loads(MANIFEST.read_bytes())["revision"]
         self.fingerprint = self.engine.load_info.get("adapter", {}).get("weights_sha256")
@@ -38,6 +39,14 @@ class Student:
             "seed_rule": "uint32_be(sha256(task_id/turn)[:4])",
             "template_sha256": adapter.FILES["chat_template.jinja"],
         }
+        if v2:
+            from posttraining.sft.v2.acceptance import guard_fallback, implementations, merge_lora, process_pids
+            from posttraining.sft.v2.data import head
+            guard_fallback()
+            self.info.update(commit=head(), implementations=implementations(), merged_projections=0, device_pids=process_pids())
+            if adapter_dir:
+                cfg = self.engine.load_info["adapter"]
+                self.info["merged_projections"] = merge_lora(self.engine.model, cfg["alpha"] / cfg["rank"])
         self.log = log
         self.episodes = {}
         self.lock = threading.Lock()
@@ -69,6 +78,8 @@ class Student:
             audit = {"model": self.name, "task_id": task, "lease": lease, "turn": turn, "seed": seed,
                      "request_id": request_id, "body_sha256": body_sha256,
                      "spent_before": episode["spent"], "received_at": time.time()}
+            if getattr(self, "v2", False):
+                audit["expected_input_ids_sha256"] = headers.get("X-Student-Expected-Prefix")
             try:
                 response = self.generate(body, episode, cutoff, audit)
             except InputRejected as exc:
@@ -97,6 +108,8 @@ class Student:
         audit.update(prompt_tokens=len(ids), history_reasoning_tokens=prompt["history_reasoning_tokens"],
                      input_ids_sha256=hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest(),
                      max_new_tokens=limit)
+        if "expected_input_ids_sha256" in audit and audit["input_ids_sha256"] != audit["expected_input_ids_sha256"]:
+            return rejection("input_prefix_mismatch")
         if reason:
             return rejection(reason)
         if time.time() >= cutoff:
@@ -166,6 +179,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--adapter", type=Path)
+    parser.add_argument("--v2", action="store_true", help="Audit the input prefix and merge the inference adapter")
     parser.add_argument("--no-episode-token-limit", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--context-tokens", type=int, choices=EVALUATION_CONTEXTS, default=MAX_CONTEXT)
     parser.add_argument("--generation-tokens", type=int, choices=EVALUATION_GENERATIONS, default=MAX_GENERATION)
@@ -175,7 +189,7 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.student = Student(args.model, args.adapter, args.log, args.context_tokens, args.generation_tokens)
+        server.student = Student(args.model, args.adapter, args.log, args.context_tokens, args.generation_tokens, v2=args.v2)
         print(json.dumps(server.student.info), flush=True)
         server.serve_forever()
 

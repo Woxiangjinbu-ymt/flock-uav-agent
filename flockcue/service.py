@@ -115,7 +115,8 @@ def main():
     uav_agent.ChatOpenAI = DeploymentStudent if student else DeploymentDeepSeek
     if settings.get("context_policy") == "qwen-complete-turns-30720":
         from flockcue.student_context import StudentContext
-        context = StudentContext(settings.get("fallback_prompt_limit"), compact=settings.get("compact_receipts", False))
+        context = StudentContext(settings.get("fallback_prompt_limit"), compact=settings.get("compact_receipts", False),
+                                 audit_prefix=student and settings.get("audit_student_prefix", False))
         uav_agent.ChatOpenAI.context_window = context
         atexit.register(context.close)
     agent_api_service.AGENT_CONFIG_FILE = str(args.config.resolve())
