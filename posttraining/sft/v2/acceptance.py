@@ -310,6 +310,7 @@ def numerics(model, pack, work):
                 require(delta <= 0.001, f"Prefix loss differs at row {r}: {delta}")
     return {
         "kernels": result,
+        "layer_audit": layer_audit(work),
         "prefix_equivalence": differences,
         "sample_sequences": picks,
     }
