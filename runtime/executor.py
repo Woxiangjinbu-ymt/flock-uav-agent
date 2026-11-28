@@ -29,6 +29,14 @@ ZIP = ROOT / "datasets/original-benchmark/benchmark.zip"
 ZIP_SHA = "b5040097d2bfdd44600f3bf486fdb43ee3eb1247fec9c67900b5fcda6feb94a3"
 EXPANSION_REGISTRATION = ROOT / "datasets/teacher/2026-11-15-expansion/registration.json"
 EXPANSION_PLAN = "flockcue-teacher-expansion-60"
+PILOT_PLAN = "flockcue-teacher-v2-pilot"
+PILOT_REGISTRATION = ROOT / "datasets/teacher/teacher-collection-v2-pilot/registration.json"
+FALLBACK_REGISTRATION = PILOT_REGISTRATION.parent / "fallback-48k/registration.json"
+COLLECTION_PLAN = "flockcue-teacher-v2-training"
+COLLECTION_REGISTRATION = ROOT / "datasets/teacher/teacher-collection-v2/registration.json"
+REPAIR_PLAN = "flockcue-teacher-v2-supplement"
+REPAIR_REGISTRATION = COLLECTION_REGISTRATION.with_name("supplement.json")
+TEACHER_PLANS = {EXPANSION_PLAN, PILOT_PLAN, COLLECTION_PLAN, REPAIR_PLAN}
 PLAN = "flockcue-600-first-pass"
 PLAN_SHA = "6589d8e1b4be6664cb3d651f09fe2cc54e41ffca7a361a6dae675ee455ec8823"
 STAGE = ROOT.parent / f"{ROOT.name}-runs" / PLAN
@@ -99,13 +107,37 @@ def canonical_scenes():
     return scenes
 
 
+def collection_train_roles():
+    registration = read_json(COLLECTION_REGISTRATION)
+    inventory = COLLECTION_REGISTRATION.with_name("scene-roles.csv").read_bytes()
+    if digest(inventory) != registration["roles_sha256"]:
+        raise ValueError("Training roles differ from the frozen collection inventory")
+    return {r["session_id"]: r["parent_role"] for r in csv.DictReader(inventory.decode().splitlines())
+            if r["role"] == "train"}
+
+
 def select_scenes(scenes):
-    if PLAN == EXPANSION_PLAN:
+    if PLAN in {COLLECTION_PLAN, REPAIR_PLAN}:
+        carried = read_json(COLLECTION_REGISTRATION)["carried_seals"]
+        remaining = collection_train_roles().keys() - carried.keys()
+        if PLAN == REPAIR_PLAN:
+            selected = set(read_json(REPAIR_REGISTRATION)["prefixes"])
+            if not selected <= remaining:
+                raise ValueError("Supplement contains scenes outside the training collection")
+            remaining = selected
+        return [(name, scene) for name, scene in scenes if scene["id"] in remaining]
+    if PLAN in {EXPANSION_PLAN, PILOT_PLAN}:
         registration = read_json(EXPANSION_REGISTRATION)
         inventory = (ROOT / "datasets/original-benchmark/scene-roles.csv").read_bytes()
         candidates = {r["session_id"] for r in csv.DictReader(inventory.decode().splitlines())
                       if r["role"] == "expansion_pool"}
         selected = set(registration["session_ids"])
+        if PLAN == PILOT_PLAN:
+            pilot = read_json(PILOT_REGISTRATION)
+            holdout = set(pilot["additional_validation"])
+            if (set(pilot["pilot_scenes"]) != selected or len(holdout) != 6 or not holdout <= candidates - selected
+                    or digest(inventory) != pilot["parent_roles_sha256"]):
+                raise ValueError("Pilot scenes must be the three registered training scenes")
         if (digest(inventory) != registration["role_inventory_sha256"] or len(selected) != 3
                 or not selected <= candidates):
             raise ValueError("Expansion registration differs from the scene inventory")
@@ -174,7 +206,7 @@ def seal_registration(stage):
         subprocess.run(["git", "-C", str(stage), *arguments], check=True)
 
 
-def prepare():
+def prepare(*, fallback_48k=False):
     from tempfile import TemporaryDirectory
 
     dest = STAGE
@@ -199,7 +231,15 @@ def prepare():
                   "provider_configs": {PROVIDER: {
                       "name": "deepseek-flash", "type": "openai-compatible", "base_url": GATEWAY,
                       "requires_api_key": True, "api_key": "", "default_model": MODEL, "default_models": [MODEL]}}}
+        if PLAN in {PILOT_PLAN, COLLECTION_PLAN, REPAIR_PLAN}:
+            config["context_policy"] = read_json(PILOT_REGISTRATION)["context_policy"]
+            config["student_episode_tokens"] = None
+        if fallback_48k or PLAN in {COLLECTION_PLAN, REPAIR_PLAN}:
+            config["compact_receipts"] = True
+            config["fallback_prompt_limit"] = read_json(FALLBACK_REGISTRATION)["fallback_prompt_tokens"]
         save_json(staged / "settings.json", config)
+        if PLAN in {COLLECTION_PLAN, REPAIR_PLAN} and digest((staged / "settings.json").read_bytes()) != read_json(COLLECTION_REGISTRATION)["settings_sha256"]:
+            raise ValueError("Collection settings differ from the accepted pilot")
         save_json(staged / "registration.json", {"protocol": plan["protocol"]["id"], "plan_sha256": PLAN_SHA,
                   "sources": current_source_hashes(), "settings": digest((staged / "settings.json").read_bytes()),
                   "workers": 8, "first_attempt_only": True, "git_head": git_head()})
@@ -599,6 +639,18 @@ def summarize(plan, rows, status):
 
 
 def source_files():
+    if PLAN == REPAIR_PLAN:
+        yield REPAIR_REGISTRATION
+    if PLAN in {COLLECTION_PLAN, REPAIR_PLAN}:
+        yield COLLECTION_REGISTRATION
+        yield COLLECTION_REGISTRATION.with_name("scene-roles.csv")
+    if PLAN in {PILOT_PLAN, COLLECTION_PLAN, REPAIR_PLAN}:
+        yield PILOT_REGISTRATION
+        yield FALLBACK_REGISTRATION
+        for name in ("requirements.txt", "trajectories/context_window.py", "inference/__init__.py",
+                     "sft/adapter.py", "sft/history.py", "sft/supervision.py"):
+            yield ROOT / "posttraining" / name
+        yield from sorted((ROOT / "posttraining/sft/tokenizer").glob("*.*"))
     for component in ("flockcue", "simulation", "runtime"):
         for base, directories, files in os.walk(ROOT / component):
             directories[:] = [name for name in directories if not name.startswith(".") and name not in

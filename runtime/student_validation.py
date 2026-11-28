@@ -15,7 +15,7 @@ import threading
 from urllib.parse import urlsplit
 
 from . import executor as rt, parallel
-from posttraining.inference import (EPISODE_TOKEN_LIMIT, EVALUATION_CONTEXTS, EVALUATION_GENERATIONS,
+from posttraining.inference import (HISTORICAL_EPISODE_TOKEN_LIMIT, EVALUATION_CONTEXTS, EVALUATION_GENERATIONS, FALLBACK_CONTEXT,
                                    MAX_CONTEXT, MAX_GENERATION, SAMPLING)
 from posttraining.sft import adapter as student_adapter, benchmark, checkpoint
 
@@ -42,8 +42,27 @@ TEACHER_EXPANSION_SOURCES = "3c75c7ae162bcb8d0f4a34c0708e436bfea1444d8683bbc9c68
 # Same deployment with the public provider display name in runtime/executor.py.
 PUBLIC_RELEASE_SOURCES = "6adce22cdb558a7216da987f8304d48faf494a262d088a2620eb7f261756ccbb"
 
+# Uncapped student service and pilot episode metadata on the current deployment.
+UNCAPPED_PILOT_SOURCES = "1ac4a12c9c5219cacc30be1559a812f3bb189216a28bddcb94462f639d6f8c8e"
 
-def build_plan():
+
+COMPACT_PILOT_SOURCES = "2793d80262da7e87610b4f6990fc5b1c24c7f020400102089c13dd4ac85e0eee"
+# Adds the training-scene dispatcher to the same compact-receipt deployment.
+COMPACT_COLLECTION_SOURCES = "2b7c50dfd33facb772f16cbdba473429391e3b8eaa08d639f2b877190ea8e1e2"
+
+# Live paired arms can share the repaired simulation clock. Historical comparisons keep their original sources.
+SERIAL_CLOCK_SOURCES = "25036b6b2008128f61a55d962addd3829c531c406cf6194e8a8146eb9f6c0828"
+
+SUPPLEMENT_INITIAL_CHECK_SOURCES = "6df668b83af8c1b970db6525b23b46c08795b691a7aff6421dce0457b5d53a93"
+
+
+def build_plan(*, uncapped=True, context_tokens=MAX_CONTEXT, generation_tokens=MAX_GENERATION):
+    if context_tokens not in EVALUATION_CONTEXTS or (not uncapped and context_tokens != MAX_CONTEXT):
+        raise ValueError("Unsupported validation context window")
+    if generation_tokens not in EVALUATION_GENERATIONS or (not uncapped and generation_tokens != MAX_GENERATION):
+        raise ValueError("Unsupported validation generation limit")
+    if context_tokens == FALLBACK_CONTEXT and generation_tokens != MAX_GENERATION:
+        raise ValueError("Conditional 48K reserves 2,048 tokens for generation")
     training = rt.read_json(SFT_RESULT)
     release = rt.read_json(rt.ROOT / "datasets/sft/qwen35-2b-first-pass/manifest.json")
     if rt.digest(ROLES.read_bytes()) != release["scene_roles_sha256"]:
@@ -68,10 +87,16 @@ def build_plan():
         "base_revision": adapter["base_revision"], "sft_weights_sha256": adapter["weights_sha256"],
         "sampling": SAMPLING, "thinking": True,
         "budgets": {"context_tokens": MAX_CONTEXT, "generation_tokens": MAX_GENERATION,
-                    "episode_tokens": EPISODE_TOKEN_LIMIT},
+                    "episode_tokens": HISTORICAL_EPISODE_TOKEN_LIMIT},
         "seed_rule": "uint32_be(sha256(task_id/turn)[:4])",
         "workers": 1, "grading": "original check tree with terminal HTTP model errors counted as failures",
     }
+    encoded = json.dumps(plan, ensure_ascii=False, indent=2) + "\n"
+    if rt.digest(encoded.encode()) != REFERENCE["plan_sha256"]:
+        raise ValueError("Historical A60 deployment plan mismatch")
+    if uncapped:
+        plan["student"]["budgets"].update(episode_tokens=None, context_tokens=context_tokens,
+                                         generation_tokens=generation_tokens)
     return plan
 
 
@@ -100,31 +125,26 @@ def deployment_source_digest(sources):
     return parallel.json_digest(rt, used)
 
 
-def candidate_plan(config, sources, uncapped=False, context_tokens=MAX_CONTEXT, generation_tokens=MAX_GENERATION):
-    plan = build_plan()
-    encoded = json.dumps(plan, ensure_ascii=False, indent=2) + "\n"
-    if rt.digest(encoded.encode()) != REFERENCE["plan_sha256"]:
-        raise ValueError("Historical A60 deployment plan mismatch")
+def candidate_plan(config, sources, uncapped=True, context_tokens=MAX_CONTEXT, generation_tokens=MAX_GENERATION):
+    plan = build_plan(uncapped=uncapped, context_tokens=context_tokens, generation_tokens=generation_tokens)
     digest = deployment_source_digest(sources)
-    if context_tokens not in EVALUATION_CONTEXTS or (not uncapped and context_tokens != MAX_CONTEXT):
-        raise ValueError("Historical comparisons use the original context window")
-    if generation_tokens not in EVALUATION_GENERATIONS or (not uncapped and generation_tokens != MAX_GENERATION):
-        raise ValueError("Historical comparisons use the original generation limit")
     allowed = {CONFIGURABLE_GENERATION_SOURCES, TEACHER_EXPANSION_SOURCES, PUBLIC_RELEASE_SOURCES}
     if generation_tokens == MAX_GENERATION:
         allowed.add(CONFIGURABLE_CONTEXT_SOURCES)
         if context_tokens == MAX_CONTEXT:
             allowed.add(CONFIGURABLE_BUDGET_SOURCES)
-    if not uncapped:
+    if uncapped:
+        allowed.update((UNCAPPED_PILOT_SOURCES, COMPACT_PILOT_SOURCES, COMPACT_COLLECTION_SOURCES,
+                        SERIAL_CLOCK_SOURCES, SUPPLEMENT_INITIAL_CHECK_SOURCES))
+    if context_tokens == FALLBACK_CONTEXT:
+        allowed = {COMPACT_PILOT_SOURCES, COMPACT_COLLECTION_SOURCES, SERIAL_CLOCK_SOURCES, SUPPLEMENT_INITIAL_CHECK_SOURCES}
+    elif not uncapped:
         allowed.add(REFERENCE["deployment_sources_digest"])
     if digest not in allowed:
         raise ValueError("Simulation, harness or student inference sources differ from the historical A60 deployment")
     if config["format"] != checkpoint.FORMAT or config["base_revision"] != plan["student"]["base_revision"]:
         raise ValueError("Candidate adapter has incompatible format or base revision")
     if uncapped:
-        plan["student"]["budgets"]["episode_tokens"] = None
-        plan["student"]["budgets"]["context_tokens"] = context_tokens
-        plan["student"]["budgets"]["generation_tokens"] = generation_tokens
         plan["paired_uncapped"] = True
     else:
         plan["historical_comparison"] = {**REFERENCE, "first_sft_weights_sha256": plan["student"]["sft_weights_sha256"]}
@@ -133,21 +153,17 @@ def candidate_plan(config, sources, uncapped=False, context_tokens=MAX_CONTEXT, 
     return plan
 
 
-def prepare(stage, adapter_dir=None, uncapped=False, context_tokens=MAX_CONTEXT, generation_tokens=MAX_GENERATION):
+def prepare(stage, adapter_dir=None, *, context_tokens=MAX_CONTEXT, generation_tokens=MAX_GENERATION):
     import zipfile
     if stage.exists():
         raise FileExistsError(f"Stage already exists: {stage}")
-    if uncapped and adapter_dir is None:
-        raise ValueError("The uncapped paired evaluation requires an explicit SFT checkpoint")
-    if not uncapped and (context_tokens != MAX_CONTEXT or generation_tokens != MAX_GENERATION):
-        raise ValueError("A different token budget requires a fresh paired evaluation")
     stage.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=stage.parent) as tmp:
         new = Path(tmp) / "stage"
         (new / "scenes").mkdir(parents=True)
         sources = source_hashes()
         if adapter_dir is None:
-            plan = build_plan()
+            plan = build_plan(context_tokens=context_tokens, generation_tokens=generation_tokens)
         else:
             # The service loads the exact registered files even if a training run updates its output.
             frozen = new / "adapter"
@@ -157,11 +173,7 @@ def prepare(stage, adapter_dir=None, uncapped=False, context_tokens=MAX_CONTEXT,
             config = rt.read_json(frozen / checkpoint.CONFIG)
             if rt.digest((frozen / checkpoint.WEIGHTS).read_bytes()) != config["weights_sha256"]:
                 raise ValueError("Candidate adapter checksum mismatch")
-            plan = candidate_plan(config, sources, uncapped, context_tokens, generation_tokens)
-            if not uncapped:
-                shutil.copyfile(FIRST_PAIRS, new / "historical-pairs.csv")
-                if rt.digest((new / "historical-pairs.csv").read_bytes()) != REFERENCE["pairs_sha256"]:
-                    raise ValueError("Historical A60 pairs checksum mismatch")
+            plan = candidate_plan(config, sources, context_tokens=context_tokens, generation_tokens=generation_tokens)
         rt.save_json(new / "plan.json", plan)
         rt.save_json(new / "sources.json", sources)
         with zipfile.ZipFile(rt.ZIP) as archive:
@@ -185,7 +197,9 @@ def validate_plan(stage, live=False):
         if "historical_comparison" in plan and rt.digest((stage/"historical-pairs.csv").read_bytes()) != REFERENCE["pairs_sha256"]:
             raise ValueError("Frozen historical A60 pairs checksum mismatch")
     else:
-        expected = build_plan()
+        budgets = plan["student"]["budgets"]
+        expected = build_plan(uncapped=budgets["episode_tokens"] is None, context_tokens=budgets["context_tokens"],
+                              generation_tokens=budgets["generation_tokens"])
     if plan != expected:
         raise ValueError("Saved validation plan differs from the approved held-out subset")
     if live and sources != source_hashes():
@@ -204,15 +218,19 @@ def same_or_save(path, value):
         rt.save_json(path, value)
 
 
-def launch_settings(endpoint, arm):
+def launch_settings(endpoint, arm, context_tokens=MAX_CONTEXT):
     url = urlsplit(endpoint)
     if url.scheme != "http" or url.hostname not in {"localhost", "127.0.0.1"} or url.path != "/v1" or url.query or url.fragment or url.username:
         raise ValueError("The student endpoint must be a loopback HTTP /v1 service")
     tag = f"qwen35-2b-{arm}"
-    return {"selected_provider": "flockcue_student", "share_blackboard_by_session": True,
+    settings = {"selected_provider": "flockcue_student", "share_blackboard_by_session": True,
             "toolchain_json_recording": True, "uav_api_key": "", "provider_configs": {
                 "flockcue_student": {"type": "openai-compatible", "default_model": tag, "default_models": [tag],
                                      "base_url": endpoint, "api_key": "local-student", "requires_api_key": True}}}
+    if context_tokens == FALLBACK_CONTEXT:
+        settings.update(context_policy="qwen-complete-turns-30720", compact_receipts=True,
+                        fallback_prompt_limit=FALLBACK_CONTEXT - MAX_GENERATION)
+    return settings
 
 
 def check_provider(endpoint, arm, plan):
@@ -264,7 +282,7 @@ def run(stage, arm, endpoint, scene_id):
             raise ValueError("Simulation, controller or agent packages differ from the historical A60 deployment")
         if scene_id and any(not sealed_record(stage/arm, s) for s in plan["sessions"][:SCENE_IDS.index(scene_id)]):
             raise ValueError("Candidate scenes must run in the registered order")
-    settings = launch_settings(endpoint, arm)
+    settings = launch_settings(endpoint, arm, plan["student"]["budgets"]["context_tokens"])
     arm_root = stage / arm
     arm_root.mkdir(exist_ok=True)
     same_or_save(stage/"packages.json", packages)
@@ -470,9 +488,9 @@ def main():
             parser.add_argument("--context-tokens", type=int, choices=EVALUATION_CONTEXTS, default=MAX_CONTEXT)
             parser.add_argument("--generation-tokens", type=int, choices=EVALUATION_GENERATIONS, default=MAX_GENERATION)
             parser.add_argument("--no-episode-token-limit", action="store_true",
-                                help="Run both arms live with no cumulative per-task token limit")
+                                help=argparse.SUPPRESS)
             parser.add_argument("--adapter", type=Path,
-                                help="Freeze these LoRA files and evaluate one SFT arm against archived A60 controls")
+                                help="Freeze these LoRA files for a paired evaluation with the base model")
         if name == "run":
             parser.add_argument("--arm",choices=ARMS,required=True)
             parser.add_argument("--endpoint",required=True)
@@ -481,7 +499,7 @@ def main():
     stage = args.stage.resolve()
     rt.use_stage(stage)
     if args.command == "prepare":
-        prepare(stage, args.adapter, args.no_episode_token_limit, args.context_tokens, args.generation_tokens)
+        prepare(stage, args.adapter, context_tokens=args.context_tokens, generation_tokens=args.generation_tokens)
     else:
         with parallel.attempt_lock(stage):
             if args.command == "run":

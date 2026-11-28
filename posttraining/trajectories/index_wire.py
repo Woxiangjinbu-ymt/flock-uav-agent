@@ -10,6 +10,7 @@ import shutil
 from tempfile import TemporaryDirectory
 
 from flockcue.provider import execution_history
+from flockcue.recording.compact_receipts import compact_receipts
 
 from .rebuild import AUDIT, ROOT, blob, digest, file_digest, must_match, packed, provider_payload
 
@@ -79,6 +80,7 @@ class WireEvidence:
         self.receipts = {}
         self.history = []
         self.call_ids = set()
+        self.context_events = {}
 
     def model_start(self, logical_id):
         require(logical_id not in self.models, "Duplicate logical model")
@@ -109,6 +111,17 @@ class WireEvidence:
         model = self.models[logical_id]
         messages = request["messages"]
         issues = model["issues"]
+        if logical_id in self.context_events:
+            context = self.context_events[logical_id]
+            if context["window"].get("compact_receipts"):
+                original = [{**msg, "content": self.receipts.get(msg["tool_call_id"], msg["content"])}
+                            if msg["role"] == "tool" else msg for msg in messages]
+                if compact_receipts(original) != messages:
+                    issues.append("visible_receipt_projection_differs")
+                messages = original
+            messages = list(messages)
+            for index, original in context["omitted"]:
+                messages.insert(index, original)
         if any(marker in body for marker in PRIVATE_MARKERS):
             issues.append("private_marker_in_public_request")
         users = [m.get("content") for m in messages if m.get("role") == "user"]
@@ -121,7 +134,7 @@ class WireEvidence:
         if Counter(m["tool_call_id"] for m in history_tools) != expected_calls:
             issues.append("visible_call_id_set_differs")
         for tool in history_tools:
-            if self.receipts.get(tool["tool_call_id"]) != digest(tool["content"].encode()):
+            if self.receipts.get(tool["tool_call_id"]) != tool["content"]:
                 issues.append("visible_tool_receipt_unverified")
 
         index = {
@@ -135,7 +148,7 @@ class WireEvidence:
         }
         self.attempts[attempt_id] = {"index": index, "logical": logical_id, "header": None, "chunks": []}
         model["attempts"].append(index)
-        model["visible_message_count"] = len(messages)
+        model["visible_message_count"] = len(request["messages"])
         if self.example:
             model["example"] = {"request": request, "target": None, "receipts": []}
 
@@ -290,7 +303,7 @@ class WireEvidence:
         call["receipt"] = location
         call["receipt_sha256"] = digest(output["content"].encode())
         call["receipt_status"] = output["status"]
-        self.receipts[call_id] = digest((output["content"] + self.annotations.get(call_id, "")).encode())
+        self.receipts[call_id] = output["content"] + self.annotations.get(call_id, "")
         if self.example:
             model["example"]["receipts"].append(
                 {
@@ -352,6 +365,10 @@ def read_archive(path, episode, command, annotations, example):
                 episode["archive_end"] = event["reason"]
             elif kind == "model_start":
                 evidence.model_start(event["logical_call_id"])
+            elif kind == "student_context":
+                logical_id = event["logical_call_id"]
+                evidence.context_events[logical_id] = event
+                evidence.models[logical_id]["student_context"] = event["window"]
             elif kind == "http_request":
                 evidence.request(event, location)
             elif kind.startswith("http_response_"):
@@ -393,7 +410,7 @@ def annotations_for(folder, files, command_id, command):
     return annotations
 
 
-def scene_indices(registered_run, folder, files, scene_id, split):
+def scene_indices(registered_run, folder, files, scene_id, split, task_ids=None):
     commands = defaultdict(set)
     metrics = folder / "agent-traces/reproduction-metrics.jsonl"
     for line in sealed_bytes(folder, files, metrics).splitlines():
@@ -409,6 +426,8 @@ def scene_indices(registered_run, folder, files, scene_id, split):
     results = json.loads(sealed_bytes(folder, files, folder / "results.json"))
     require(len(results) == 20, f"Expected one 20-task scene: {scene_id}")
     for index, row in enumerate(results, 1):
+        if task_ids is not None and row["task_id"] not in task_ids:
+            continue
         task_id, job_id = row["task_id"], row["job_id"]
         require(row["session_id"] == scene_id and len(commands[job_id]) == 1, "Task/job binding")
         (command_id,) = commands[job_id]
