@@ -25,6 +25,7 @@ from posttraining.sft.checkpoint import load_adapter
 from runtime.executor import read_json, save_json
 
 from .data import RELEASE, Pack, digest, exclusive, head, require, verify_source
+from .kernels import install_convolutions, install_gated_delta
 from .trainer import decision_losses, fresh, optimizer_for, set_recompute
 
 FUNCTIONS = {
@@ -41,7 +42,8 @@ def implementations():
     result = {}
     for name, package in FUNCTIONS.items():
         fn = getattr(qwen, name)
-        code = inspect.getclosurevars(fn).nonlocals
+        binding = getattr(fn, "_flockcue_binding", fn)
+        code = inspect.getclosurevars(binding).nonlocals
         implementation = code.get("implementation")
         require(
             callable(implementation)
@@ -50,6 +52,25 @@ def implementations():
             f"Missing optimized {name}: {implementation}",
         )
         result[name] = implementation.__module__ + "." + implementation.__name__
+        if binding is not fn:
+            entry = fn.__module__ + "." + fn.__qualname__
+            if name == "torch_chunk_gated_delta_rule":
+                from .gated_delta import (
+                    _gated_delta_state,
+                    chunk_gated_delta_rule_bwd_dhu,
+                )
+
+                result[name] = {
+                    "entry": entry,
+                    "dense_forward": _gated_delta_state.fn.__module__ + "." + _gated_delta_state.fn.__name__,
+                    "reverse_scan": chunk_gated_delta_rule_bwd_dhu.__module__
+                    + "."
+                    + chunk_gated_delta_rule_bwd_dhu.__name__,
+                    "packed_forward": result[name],
+                    "triton_f32_default": os.environ["TRITON_F32_DEFAULT"],
+                }
+            else:
+                result[name] += " via " + entry
     return result
 
 
@@ -60,6 +81,17 @@ class RejectFallback(logging.Handler):
 
 
 def guard_fallback():
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+
+    if torch.cuda.is_available():
+        # Triton reads this setting when specializing FLA's FP32 adjoint.
+        os.environ.setdefault("TRITON_F32_DEFAULT", "ieee")
+        require(
+            os.environ["TRITON_F32_DEFAULT"] == "ieee",
+            "FLA FP32 adjoint requires IEEE products",
+        )
+        install_convolutions(qwen)
+        install_gated_delta(qwen)
     logger = logging.getLogger("transformers")
     if not any(isinstance(h, RejectFallback) for h in logger.handlers):
         logger.addHandler(RejectFallback())
@@ -131,7 +163,8 @@ def reference_ops():
     with ExitStack() as stack:
         for name in ("torch_chunk_gated_delta_rule", "causal_conv1d_fn"):
             fn = getattr(qwen, name)
-            ref = inspect.getclosurevars(fn).nonlocals["torch_function"]
+            binding = getattr(fn, "_flockcue_binding", fn)
+            ref = inspect.getclosurevars(binding).nonlocals["torch_function"]
             # The native wrapper filters optional kwargs before calling the implementation.
             keys = inspect.signature(ref).parameters
 
@@ -193,12 +226,27 @@ def numerics(model, pack, work):
         with reference_ops():
             ref, h = gradient(model, ids, span)
         distance = abs(loss - ref)
-        cosine = torch.nn.functional.cosine_similarity(g, h, dim=0).item()
+        # BF16 model gradients are already detached FP32 vectors. On the full adapter,
+        # CPU FP32 norm reduction can produce a cosine above 1 by more than the gate margin.
+        legacy_cosine = torch.nn.functional.cosine_similarity(g, h, dim=0).item()
+        cosine = torch.nn.functional.cosine_similarity(g.double(), h.double(), dim=0).item()
         result.append(
-            {"row": r, "length": end, "loss": loss, "reference": ref, "delta": distance, "cosine": cosine}
+            {
+                "row": r,
+                "length": end,
+                "loss": loss,
+                "reference": ref,
+                "delta": distance,
+                "cosine": cosine,
+                "cosine_fp32": legacy_cosine,
+            }
         )
         save_json(work / "kernel-rows.json", result)
-        require(distance <= 0.002 and cosine >= 0.999, f"Kernel comparison failed: {result[-1]}")
+    failed = [item for item in result if not (item["delta"] <= 0.002 and item["cosine"] >= 0.999)]
+    require(
+        not failed,
+        f"Kernel comparison failed on {len(failed)}/4 registered rows: {failed}",
+    )
     differences = []
     with torch.no_grad():
         for i in picks:
@@ -212,7 +260,11 @@ def numerics(model, pack, work):
                 if not delta <= 0.001:
                     save_json(work / "prefix-failure.json", differences)
                 require(delta <= 0.001, f"Prefix loss differs at row {r}: {delta}")
-    return {"kernels": result, "prefix_equivalence": differences, "sample_sequences": picks}
+    return {
+        "kernels": result,
+        "prefix_equivalence": differences,
+        "sample_sequences": picks,
+    }
 
 
 def trace(model, pack):
@@ -220,7 +272,10 @@ def trace(model, pack):
     # Record the actual model backward, including the SDPA operator and both custom kernels.
     require(model.config.head_dim == 256, "Unexpected attention head dimension")
     with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
     ) as prof:
         loss = decision_losses(model, pack.ids(i, "cuda"), pack.sequences[i][1]).mean()
         loss.backward()
@@ -234,9 +289,7 @@ def trace(model, pack):
     ):
         backward = ["aten::_scaled_dot_product_attention_math", "BmmBackward"]
     conv = [
-        n
-        for n in names
-        if "causal_conv1d" in n.lower() and any(s in n.lower() for s in ("bwd", "backward"))
+        n for n in names if "causal_conv1d" in n.lower() and any(s in n.lower() for s in ("bwd", "backward"))
     ]
     delta = [
         n
@@ -244,11 +297,24 @@ def trace(model, pack):
         if any(s in n.lower() for s in ("gateddelta", "gated_delta", "chunk_bwd"))
         and any(s in n.lower() for s in ("bwd", "backward"))
     ]
+    forward_scan = [n for n in names if "_gated_delta_state" in n]
+    reverse_scan = [n for n in names if "chunk_gated_delta_rule_bwd_kernel_dhu" in n]
+    require(
+        forward_scan and reverse_scan,
+        f"Missing dense Triton forward or FLA adjoint: {forward_scan, reverse_scan}",
+    )
     require(
         backward and conv and delta,
         f"Expected SDPA, causal convolution and gated-delta backward: {backward, conv, delta}",
     )
-    return {"head_dim": 256, "sdpa_backward": backward, "conv_backward": conv, "delta_backward": delta}
+    return {
+        "head_dim": 256,
+        "sdpa_backward": backward,
+        "conv_backward": conv,
+        "delta_backward": delta,
+        "state_forward": forward_scan,
+        "state_backward": reverse_scan,
+    }
 
 
 def timed_case(model_path, pack, i, enabled):
@@ -442,6 +508,8 @@ def accepted(root, model_path, pack):
         and report["operators"]["sdpa_backward"]
         and report["operators"]["conv_backward"]
         and report["operators"]["delta_backward"]
+        and report["operators"]["state_forward"]
+        and report["operators"]["state_backward"]
         and len(report["dynamic"]) == 3
         and all(0 <= r["delta"] <= 1e-4 for r in report["dynamic"]),
         "Incomplete GPU numerical evidence",
