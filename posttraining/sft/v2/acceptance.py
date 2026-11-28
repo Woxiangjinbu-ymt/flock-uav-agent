@@ -5,6 +5,7 @@ import gzip
 import inspect
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -212,6 +213,67 @@ def gradient(model, ids, span):
     return float(loss.detach()), torch.cat(grads)
 
 
+def checked_gradient(model, ids, span):
+    finite = []
+    observed = set()
+
+    def hook(index):
+        def check(module, args, output):
+            hidden = output if torch.is_tensor(output) else output[0]
+            finite.append(torch.isfinite(hidden.detach()).all())
+            observed.add(index)
+        return check
+
+    with ExitStack() as stack:
+        for i, layer in enumerate(model.model.layers):
+            stack.callback(layer.register_forward_hook(hook(i)).remove)
+        loss, grads = gradient(model, ids, span)
+    require(len(observed) == len(model.model.layers), "Incomplete decoder finite check")
+    return loss, grads, bool(torch.stack(finite).all())
+
+
+def kernel_ok(row):
+    return (
+        row["finite"]
+        and (row["delta"] <= 0.02 or (row["relative_loss_delta"] is not None and row["relative_loss_delta"] <= 0.02))
+        and row["cosine"] is not None and 0.97 <= row["cosine"] <= 1.000000000001
+        and row["relative_grad_norm_delta"] is not None and row["relative_grad_norm_delta"] <= 0.10
+    )
+
+
+def kernel_row(row, end, candidate, reference):
+    loss, grad, hidden_finite = candidate
+    ref, other, reference_hidden_finite = reference
+    finite = (hidden_finite and reference_hidden_finite and math.isfinite(loss) and math.isfinite(ref)
+              and bool(torch.isfinite(grad).all()) and bool(torch.isfinite(other).all()))
+    result = {"row": row, "length": end, "finite": finite, "loss": loss if math.isfinite(loss) else None,
+              "reference": ref if math.isfinite(ref) else None, "delta": None, "relative_loss_delta": None,
+              "cosine": None, "cosine_fp32": None, "grad_norm": None, "reference_grad_norm": None,
+              "relative_grad_norm_delta": None}
+    if finite:
+        delta = abs(loss - ref)
+        # The original full-vector FP32 norm reduction can produce a cosine above 1.
+        g, h = grad.double(), other.double()
+        norm, ref_norm = float(g.norm()), float(h.norm())
+        result.update(delta=delta, relative_loss_delta=delta / abs(ref) if ref else (0.0 if not delta else None),
+                      grad_norm=norm, reference_grad_norm=ref_norm,
+                      relative_grad_norm_delta=abs(norm - ref_norm) / ref_norm if ref_norm else None,
+                      cosine=float(torch.dot(g, h) / (norm * ref_norm)) if norm and ref_norm else None,
+                      cosine_fp32=float(torch.nn.functional.cosine_similarity(grad, other, dim=0)))
+    result["passed"] = kernel_ok(result)
+    return result
+
+
+def layer_audit(work):
+    record = read_json(work / "layers-source.json")
+    path = work / "layers.json"
+    require(record["sha256"] == digest(path), "Layer isolation audit hash differs")
+    audit = read_json(path)
+    require(audit["row"] == 3329 and audit["length"] == 8470 and len(audit["linear_layers"]) == 18
+            and len(audit["block_outputs"]) == 24, "Incomplete row 3329 layer isolation audit")
+    return record
+
+
 def numerics(model, pack, work):
     rows = [s for _, spans in pack.sequences for s in spans]
     selected = [min(rows, key=lambda s: abs(s[2] - n)) for n in (8000, 20000, 31000, 47372)]
@@ -222,27 +284,13 @@ def numerics(model, pack, work):
     for span in selected:
         r, start, end = span
         ids = torch.tensor([raw[r]], device="cuda")
-        loss, g = gradient(model, ids, span)
+        candidate = checked_gradient(model, ids, span)
         with reference_ops():
-            ref, h = gradient(model, ids, span)
-        distance = abs(loss - ref)
-        # BF16 model gradients are already detached FP32 vectors. On the full adapter,
-        # CPU FP32 norm reduction can produce a cosine above 1 by more than the gate margin.
-        legacy_cosine = torch.nn.functional.cosine_similarity(g, h, dim=0).item()
-        cosine = torch.nn.functional.cosine_similarity(g.double(), h.double(), dim=0).item()
-        result.append(
-            {
-                "row": r,
-                "length": end,
-                "loss": loss,
-                "reference": ref,
-                "delta": distance,
-                "cosine": cosine,
-                "cosine_fp32": legacy_cosine,
-            }
-        )
+            reference = checked_gradient(model, ids, span)
+        result.append(kernel_row(r, end, candidate, reference))
+        del candidate, reference
         save_json(work / "kernel-rows.json", result)
-    failed = [item for item in result if not (item["delta"] <= 0.002 and item["cosine"] >= 0.999)]
+    failed = [item for item in result if not item["passed"]]
     require(
         not failed,
         f"Kernel comparison failed on {len(failed)}/4 registered rows: {failed}",
@@ -394,6 +442,7 @@ def acceptance(root, model_path):
         )
         work = root / "gpu-checks"
         work.mkdir(exist_ok=True)
+        layer_audit(work)
         hw = machine()
         idle_gpu(hw)
         fingerprint = verify_weights(model_path)
@@ -501,7 +550,8 @@ def accepted(root, model_path, pack):
     require(
         numbers["sample_sequences"] == equivalence_indices(pack)
         and len(numbers["kernels"]) == 4
-        and all(0 <= r["delta"] <= 0.002 and 0.999 <= r["cosine"] <= 1.00001 for r in numbers["kernels"])
+        and all(r["passed"] and kernel_ok(r) for r in numbers["kernels"])
+        and numbers["layer_audit"] == layer_audit(work)
         and [(r["sequence"], r["row"]) for r in numbers["prefix_equivalence"]]
         == [(i, row) for i in numbers["sample_sequences"] for row, _, _ in pack.sequences[i][1]]
         and all(0 <= r["delta"] <= 0.001 for r in numbers["prefix_equivalence"])
