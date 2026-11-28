@@ -110,6 +110,8 @@ CPU 从发布包独立写出两份 uint32 token 流、行号及半开监督区�
 
 本地已完成双构建、完整原行监督核对、两种 tokenizer 环境的三道归档题前缀对照、缩小尺寸的 Qwen3.5 梯度与故障续训对照，以及训练侧三个场景的本机并发仿真演练。演练使用返回固定错误的 CPU 服务，检查端口隔离、输入哈希、终态独立评分及证据封存。正式 180 题留给同配置的 GPU 服务。
 
+**开发暴露记录（2026-11-28）。** 复核期间，两条既有调度回归调用全量题库加载器，在筛选训练场景前已解压、解析含 B 折 15 场的 ZIP 成员，并遍历题号和检查树计数。测试输出只有断言结果，未输出 B 折题文、逐题分数，未运行 B 折仿真，训练包与 v2 选模计划均未加入这些场景。两条回归已改为从冻结角色表先筛训练文件名再解压；复跑使用 ZIP 成员访问拦截。后续报告保留此次开发读取记录。
+
 另用固定 2B 基座、历史首轮适配器做 CPU 推理诊断。64-token 短前缀上合并 114 个投影后，绝对最大差 0.1875、相对 L2 差 1.2397%，16 个贪心 token 全部相同。相对差超过本单 1% 门槛。初始阈值保留，两份 v2 候选各自在目标卡和登记前缀上验收。
 
 命令从执行分支根目录运行。以下变量分别指向仓库外运行目录、已封存的 `teacher-collection-v2/full/l1`、固定 revision 的基座目录、锁定的 posttraining tokenizer Python 和含目标训练栈的 Python。GPU 机可直接使用本地已验哈希的 `merge/` 和 `validation/{scenes,plan.json,registration.json}`；保持相同 Git 提交。实跑前配置仿真、控制器、Agent 的既有环境（`FLOCKCUE_SERVER_PYTHON`、`FLOCKCUE_CONTROLLER_PYTHON`、`FLOCKCUE_AGENT_PYTHON`）；`FLOCKCUE_CONTEXT_PYTHON` 默认为 `posttraining/.venv/bin/python`。CPU 的双构建和复核无需安装 CUDA。

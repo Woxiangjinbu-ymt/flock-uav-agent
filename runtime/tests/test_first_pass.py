@@ -1,13 +1,22 @@
 """The formal command may dispatch only in one empty, exclusively held stage."""
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
+from posttraining.sft.v2.data import roles
 from runtime import __main__ as cli
 from runtime import executor, parallel
+
+
+def training_scenes():
+    names = sorted(row["source_file"] for row in roles() if row["role"] == "train")
+    with zipfile.ZipFile(executor.ZIP) as archive:
+        return [(name, json.loads(archive.read(name))) for name in names]
 
 
 class FirstPassTests(unittest.TestCase):
@@ -51,7 +60,7 @@ class FirstPassTests(unittest.TestCase):
         training = set(executor.collection_train_roles())
         carried = set(registration["carried_seals"])
         with patch.object(executor, "PLAN", executor.COLLECTION_PLAN):
-            scenes = executor.select_scenes(executor.canonical_scenes())
+            scenes = executor.select_scenes(training_scenes())
         selected = {scene["id"] for _, scene in scenes}
         self.assertEqual(len(training), 51)
         self.assertEqual(len(scenes), len(selected))
@@ -64,7 +73,7 @@ class FirstPassTests(unittest.TestCase):
         self.assertIn(executor.REPAIR_PLAN, executor.TEACHER_PLANS)
         repair = executor.read_json(executor.REPAIR_REGISTRATION)
         with patch.object(executor, "PLAN", executor.REPAIR_PLAN):
-            scenes = executor.select_scenes(executor.canonical_scenes())
+            scenes = executor.select_scenes(training_scenes())
         plan = executor.make_plan(executor.REPAIR_PLAN, scenes)
         self.assertEqual((len(scenes), plan["expected_tasks"], plan["expected_checks"]), (2, 40, 243))
         kept = []
