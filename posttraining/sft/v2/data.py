@@ -202,14 +202,14 @@ def read_sequences(directory):
         return list(map(json.loads, stream))
 
 
-def updates(sequences, epoch):
+def updates(sequences, epoch, minimum=16):
     order = list(range(len(sequences)))
     random.Random(123 + epoch).shuffle(order)
     group, count = [], 0
     for idx in order:
         group.append(idx)
         count += len(sequences[idx][1])
-        if count >= 16:
+        if count >= minimum:
             yield group
             group, count = [], 0
     if group:

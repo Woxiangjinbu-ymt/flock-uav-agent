@@ -51,17 +51,24 @@ class Student:
             with self.engine.generation_context() as native:
                 bindings = implementations(native_recurrent=native)
             self.info.update(commit=head(), implementations=bindings, merged_projections=0, device_pids=process_pids())
+            if adapter_dir:
+                from posttraining.sft.benchmark import PROJECTION_COUNTS
+                cfg = self.engine.load_info["adapter"]
+                scope = cfg.get("target_scope", "attn")
+                expected_count = PROJECTION_COUNTS[scope]
+                self.info["target_scope"] = scope
             if unmerged:
                 import torch
                 projections = [m for m in self.engine.model.modules() if hasattr(m, "lora_A") and hasattr(m, "lora_B")]
-                if len(projections) != 114 or any(
+                if len(projections) != expected_count or any(
                     p.dtype != torch.float32 for m in projections for p in (m.lora_A, m.lora_B)
                 ):
-                    raise ValueError("Expected 114 active FP32 LoRA projections")
+                    raise ValueError(f"Expected {expected_count} active FP32 LoRA projections")
                 self.info.update(adapter_mode="unmerged", active_adapter_projections=len(projections))
             elif adapter_dir:
-                cfg = self.engine.load_info["adapter"]
                 self.info["merged_projections"] = merge_lora(self.engine.model, cfg["alpha"] / cfg["rank"])
+                if self.info["merged_projections"] != expected_count:
+                    raise ValueError(f"Expected {expected_count} merged LoRA projections")
         self.log = log
         self.episodes = {}
         self.lock = threading.Lock()

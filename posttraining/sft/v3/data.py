@@ -10,7 +10,7 @@ import sys
 from posttraining.sft.adapter import EOS_IDS
 from posttraining.sft.history import sha
 from posttraining.sft.train import digest
-from posttraining.sft.v2.data import RELEASE, head, require, write_sequence
+from posttraining.sft.v2.data import RELEASE, Pack, head, require, write_sequence
 from posttraining.trajectories.rebuild import packed
 from runtime.executor import read_json, save_json
 from .dataset import FALLBACK, LIMIT, PACKS, PROMPT_LIMIT, TOKENIZER
@@ -183,3 +183,34 @@ def compare_packs(root):
         require(next(clean_rows, None) is None, "Extra clean decisions")
     return {"removed": dict(removed), "identical_kept_rows": kept, "tasks_lost": len(raw_tasks-clean_tasks),
             "identical_kept_immediate_successors_of_removed_turns": following}
+
+
+class TrainingPack(Pack):
+    """Open only the clean release that passed both P1 rebuilds."""
+
+    def __init__(self, folder):
+        from itertools import accumulate
+        import numpy as np
+        from posttraining.sft.v2.data import read_sequences
+
+        self.folder = folder
+        self.release_sha256 = digest(folder / "manifest.json")
+        require(self.release_sha256 == "802d47b9acf55f51ca6296cf923774acc2de6f8431c4a0298588c24452f49c8c",
+                "Expected the accepted clean-4096 release")
+        self.manifest = read_json(folder / "manifest.json")
+        for path, info in self.manifest["files"].items():
+            require(digest(folder / path) == info["sha256"], f"Changed training input {path}")
+        self.sequences = read_sequences(folder / "merge")
+        self.tags = read_json(folder / "merge/categories.json")
+        self.tokens = np.memmap(folder / "merge/tokens.u32", mode="r", dtype="<u4")
+        self.offsets = list(accumulate((length for length, _ in self.sequences), initial=0))
+        require(self.offsets[-1] == len(self.tokens), "Invalid merged extent")
+        with (folder / "index.jsonl").open("rb") as refs:
+            self.thought = [r["supervised_reasoning_tokens"] for r in map(json.loads, refs)]
+        for offset, (_, spans) in zip(self.offsets, self.sequences):
+            for r, a, b in spans:
+                part = self.tokens[offset+a:offset+b]
+                closes = np.flatnonzero(part == 248069)
+                # Empty thoughts have no reasoning tokens under the P1 parser.
+                require(len(closes) == 1 and (self.thought[r-1] == 0 or self.thought[r-1] == int(closes[0])),
+                        f"Reasoning boundary differs at row {r}")

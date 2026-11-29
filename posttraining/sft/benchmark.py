@@ -21,6 +21,8 @@ PROJECTIONS = {
     "self_attn": {"q_proj", "k_proj", "v_proj", "o_proj"},
     "linear_attn": {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"},
 }
+PROJECTIONS_WITH_MLP = {**PROJECTIONS, "mlp": {"gate_proj", "up_proj", "down_proj"}}
+PROJECTION_COUNTS = {"attn": 114, "attn_mlp": 186}
 PACKAGES = ("transformers", "flash-attn", "flash-linear-attention", "fla-core", "causal-conv1d", "triton")
 LEARNING_RATE = 2e-4
 GIB = 2**30
@@ -113,7 +115,7 @@ def load_text_model(path):
     return model.to("cuda").requires_grad_(False)
 
 
-def attach_lora(model, rank, alpha):
+def attach_lora(model, rank, alpha, *, include_mlp=False):
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -136,11 +138,12 @@ def attach_lora(model, rank, alpha):
             delta = F.linear(down, self.lora_B.to(inputs.dtype))
             return self.base(inputs) + delta * (alpha / rank)
 
+    targets = PROJECTIONS_WITH_MLP if include_mlp else PROJECTIONS
     counts = {}
     first_lora_b = None
     for path, layer in list(model.named_modules()):
         parts = path.split(".")
-        if len(parts) < 3 or parts[-1] not in PROJECTIONS.get(parts[-2], ()) or not isinstance(layer, nn.Linear):
+        if len(parts) < 3 or parts[-1] not in targets.get(parts[-2], ()) or not isinstance(layer, nn.Linear):
             continue
         projection = LoRAProjection(layer)
         if first_lora_b is None:
@@ -148,7 +151,7 @@ def attach_lora(model, rank, alpha):
         setattr(model.get_submodule(path.rsplit(".", 1)[0]), parts[-1], projection)
         name = ".".join(parts[-2:])
         counts[name] = counts.get(name, 0) + 1
-    required = {f"{group}.{name}" for group, names in PROJECTIONS.items() for name in names}
+    required = {f"{group}.{name}" for group, names in targets.items() for name in names}
     if missing := required.difference(counts):
         raise RuntimeError(f"Required LoRA projections missing: {sorted(missing)}")
     return counts, first_lora_b

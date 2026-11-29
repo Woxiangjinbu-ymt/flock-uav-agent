@@ -210,15 +210,15 @@ def originals(numbers):
         return {n: json.loads(line)["input_ids"] for n, line in enumerate(f, 1) if n in numbers}
 
 
-def gradient(model, ids, span):
+def gradient(model, ids, span, loss_fn=decision_losses):
     model.zero_grad(set_to_none=True)
-    loss = decision_losses(model, ids, [span])[0]
+    loss = loss_fn(model, ids, [span])[0]
     loss.backward()
     grads = [p.grad.detach().reshape(-1).float().cpu() for p in model.parameters() if p.requires_grad]
     return float(loss.detach()), torch.cat(grads)
 
 
-def checked_gradient(model, ids, span):
+def checked_gradient(model, ids, span, loss_fn=decision_losses):
     finite = []
     observed = set()
 
@@ -232,7 +232,7 @@ def checked_gradient(model, ids, span):
     with ExitStack() as stack:
         for i, layer in enumerate(model.model.layers):
             stack.callback(layer.register_forward_hook(hook(i)).remove)
-        loss, grads = gradient(model, ids, span)
+        loss, grads = gradient(model, ids, span, loss_fn)
     require(len(observed) == len(model.model.layers), "Incomplete decoder finite check")
     return loss, grads, bool(torch.stack(finite).all())
 
@@ -321,8 +321,8 @@ def numerics(model, pack, work):
     }
 
 
-def trace(model, pack):
-    i = representative(pack)["8000"]
+def trace(model, pack, *, loss_fn=decision_losses, sequence=None):
+    i = representative(pack)["8000"] if sequence is None else sequence
     # Record the actual model backward, including the SDPA operator and both custom kernels.
     require(model.config.head_dim == 256, "Unexpected attention head dimension")
     with torch.profiler.profile(
@@ -331,7 +331,7 @@ def trace(model, pack):
             torch.profiler.ProfilerActivity.CUDA,
         ]
     ) as prof:
-        loss = decision_losses(model, pack.ids(i, "cuda"), pack.sequences[i][1]).mean()
+        loss = loss_fn(model, pack.ids(i, "cuda"), pack.sequences[i][1]).mean()
         loss.backward()
         torch.cuda.synchronize()
     names = sorted({event.name for event in prof.events()})
@@ -363,6 +363,7 @@ def trace(model, pack):
     )
     return {
         "head_dim": 256,
+        "sdpa_forward": [n for n in names if n.startswith("aten::_scaled_dot_product_") and "backward" not in n],
         "sdpa_backward": backward,
         "conv_backward": conv,
         "delta_backward": delta,

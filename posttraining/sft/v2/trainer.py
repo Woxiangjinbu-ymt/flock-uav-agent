@@ -96,14 +96,16 @@ def category_losses(records, tags):
     return {k: {"decisions": n, "supervised_tokens": t, "loss": s / t} for k, (n, t, s) in totals.items()}
 
 
-def snapshot(root, label, model):
+def snapshot(root, label, model, rank=16, alpha=32):
     target = root / label
     with TemporaryDirectory(dir=root) as tmp:
         staged = Path(tmp) / "export"
-        cfg = save_adapter(model, staged, 16, 32, REVISION)
+        cfg = save_adapter(model, staged, rank, alpha, REVISION)
         if target.exists():
+            existing = read_json(target / CONFIG)
+            existing.setdefault("target_scope", "attn")
             require(
-                read_json(target / CONFIG) == cfg and digest(target / WEIGHTS) == cfg["weights_sha256"],
+                existing == cfg and digest(target / WEIGHTS) == cfg["weights_sha256"],
                 f"Existing export differs: {target}",
             )
         else:
@@ -123,7 +125,20 @@ def save_state(path, state):
     tmp.replace(path)
 
 
-def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50):
+def decision_update(model, pack, group, identity, device, spans):
+    values = []
+    for i in group:
+        length, ranges = pack.sequences[i]
+        set_recompute(model, length > identity["checkpoint_off_max_tokens"])
+        per_decision = decision_losses(model, pack.ids(i, device), ranges)
+        (per_decision.sum() / len(spans)).backward()
+        values.append(per_decision.detach())
+    losses = torch.cat(values).float().cpu().tolist()
+    return losses, fmean(losses), {}
+
+
+def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50, *,
+        backward_update=decision_update, epoch_summary=None):
     params = {k: p for k, p in model.named_parameters() if p.requires_grad}
     require(
         params
@@ -131,7 +146,14 @@ def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50)
         "Only FP32 adapters may train",
     )
     optimizer = optimizer_for(model, device == "cuda")
-    groups = [list(updates(pack.sequences, e)) for e in range(2)]
+    epochs = identity.get("epochs", 2)
+    minimum = identity.get("min_decisions_per_update", 16)
+    groups = [list(updates(pack.sequences, e, minimum)) for e in range(epochs)]
+    if identity.get("merge_short_tail", False):
+        for batches in groups:
+            if len(batches) > 1 and sum(len(pack.sequences[i][1]) for i in batches[-1]) < minimum:
+                tail = batches.pop()
+                batches[-1].extend(tail)
     total = sum(map(len, groups))
     cumulative = 0
     half_distances = []
@@ -139,6 +161,11 @@ def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50)
         cumulative += len(group)
         half_distances.append(abs(cumulative - len(pack.sequences) / 2))
     half = half_distances.index(min(half_distances)) + 1
+    labels = {half: "epoch-0.5"}
+    completed = 0
+    for e, batches in enumerate(groups, 1):
+        completed += len(batches)
+        labels[completed] = f"epoch-{e}"
     plan = [(e, group) for e, epoch_groups in enumerate(groups, 1) for group in epoch_groups]
     state_path = root / "checkpoint.pt"
     run_path = root / "run.json"
@@ -204,16 +231,8 @@ def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50)
             if device == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             spans = [span for i in group for span in pack.sequences[i][1]]
-            values = []
-            for i in group:
-                length, ranges = pack.sequences[i]
-                set_recompute(model, length > identity["checkpoint_off_max_tokens"])
-                per_decision = decision_losses(model, pack.ids(i, device), ranges)
-                (per_decision.sum() / len(spans)).backward()
-                values.append(per_decision.detach())
-            losses = torch.cat(values).float().cpu().tolist()
+            losses, loss, extra = backward_update(model, pack, group, identity, device, spans)
             norm = float(torch.nn.utils.clip_grad_norm_(list(params.values()), 1.0))
-            loss = fmean(losses)
             reason = halt_reason(
                 [r["loss"] for r in records] + [loss], [r["grad_norm"] for r in records] + [norm]
             )
@@ -246,6 +265,7 @@ def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50)
             record = {
                 "update": update,
                 "epoch": epoch,
+                **extra,
                 "sequences": group,
                 "sequence_count": len(group),
                 "decision_count": len(spans),
@@ -263,9 +283,11 @@ def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50)
             }
             records.append(record)
             log.write(json.dumps(record) + "\n")
-            label = {half: "epoch-0.5", len(groups[0]): "epoch-1", total: "epoch-2"}.get(update)
+            label = labels.get(update)
             if label:
-                snapshot(root, label, model)
+                snapshot(root, label, model, identity.get("rank", 16), identity.get("alpha", 32))
+                if epoch_summary and label != "epoch-0.5":
+                    epoch_summary(root, epoch, model, device, pack, records)
             if label or update == 1 or update % checkpoint_every == 0:
                 save_state(
                     state_path,
@@ -294,7 +316,7 @@ def fit(model, pack, root, identity, resume, device="cuda", checkpoint_every=50)
                 "training_seconds": sum(r["seconds"] for r in records if r["epoch"] == e),
                 "category_losses": category_losses([r for r in records if r["epoch"] == e], pack.tags),
             }
-            for e in (1, 2)
+            for e in range(1, epochs + 1)
         ],
     }
 
