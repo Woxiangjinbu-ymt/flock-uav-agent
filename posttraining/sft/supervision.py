@@ -49,7 +49,7 @@ def _function(call):
     return function
 
 
-def supervise(tokenizer, messages, tools, target, *, context_limit=MAX_CONTEXT):
+def supervise(tokenizer, messages, tools, target, *, context_limit=MAX_CONTEXT, generation_limit=MAX_GENERATION):
     """Return unpadded input IDs, causal LM labels and a compact audit suitable for a ledger."""
     allowed = {"role", "content", "reasoning_content", "tool_calls"}
     require(isinstance(target, dict) and target.get("role") == "assistant" and set(target) <= allowed,
@@ -79,14 +79,14 @@ def supervise(tokenizer, messages, tools, target, *, context_limit=MAX_CONTEXT):
     whole = whole.removesuffix("\n")  # The newline after the turn belongs to the next message.
     suffix = tokenizer.encode(whole[len(prefix):], add_special_tokens=False)
     ids = prompt["input_ids"] + suffix
-    if len(ids) > context_limit or len(suffix) > MAX_GENERATION:
+    if len(ids) > context_limit or len(suffix) > generation_limit:
         raise InputRejected("sft_overlength", "Untruncated example exceeds the supported input or generation span",
                             target_tokens=len(suffix), prompt_ids_sha256=sha(canonical(prompt["input_ids"])))
     require(suffix and suffix[-1] == tokenizer.eos_token_id and
             tokenizer.decode(ids, clean_up_tokenization_spaces=False, skip_special_tokens=False) == whole,
             "sft_boundary", "Separately encoded input and target do not reconstruct the native transcript")
 
-    parsed = parse_generation(tokenizer, suffix, EOS_IDS, True, prepared, MAX_GENERATION)
+    parsed = parse_generation(tokenizer, suffix, EOS_IDS, True, prepared, generation_limit)
     require(not parsed["anomalies"] and parsed["terminated"] and parsed["message"] is not None,
             "sft_decode", f"Native target rejected by runtime parser: {parsed['anomalies']}")
     replay = parsed["message"]

@@ -263,3 +263,16 @@ def test_supervision_rejects_invalid_target_instead_of_repairing(tok):
     with pytest.raises(tool_history.InputRejected) as rejected:
         supervise(tok, [USER], TOOLS, missing)
     assert rejected.value.code == "sft_decode"
+
+
+def test_supervise_custom_generation_budget(tok):
+    target = {"role": "assistant", "content": "sample " * 2400}
+    with pytest.raises(tool_history.InputRejected, match="exceeds"):
+        supervise(tok, [USER], TOOLS, target)
+    ids, labels, audit = supervise(tok, [USER], TOOLS, target, generation_limit=4096)
+    count = audit["supervised_tokens"]
+    assert 2048 < count <= 4096
+    assert labels == [-100] * audit["masked_prompt_tokens"] + ids[-count:]
+    assert supervise(tok, [USER], TOOLS, target, generation_limit=count)[0] == ids
+    with pytest.raises(tool_history.InputRejected, match="exceeds"):
+        supervise(tok, [USER], TOOLS, target, generation_limit=count-1)
