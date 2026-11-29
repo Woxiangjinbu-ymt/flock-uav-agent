@@ -1,6 +1,7 @@
 """Transformers BF16 text inference for Qwen3.5-2B on a single CUDA device."""
 from contextlib import nullcontext
 import json
+import math
 import time
 from . import SAMPLING
 from .timing import TokenTimes, generation_stats
@@ -14,9 +15,26 @@ def _cuda():
     return torch
 
 
+class PresencePenaltyLogitsProcessor:
+    """Subtract once per distinct token generated after this request's prompt."""
+    def __init__(self, prompt_length, penalty):
+        self.prompt_length = prompt_length
+        self.penalty = penalty
+
+    def __call__(self, input_ids, scores):
+        generated = input_ids[:, self.prompt_length:]
+        if generated.shape[1] == 0:
+            return scores
+        # Every occurrence gathers the original score, so duplicate writes agree.
+        return scores.scatter(1, generated, scores.gather(1, generated) - self.penalty)
+
+
 class TransformersModel:
-    def __init__(self, path, adapter_dir=None, *, attention=None):
+    def __init__(self, path, adapter_dir=None, *, attention=None, presence_penalty=0.0):
         from transformers import Qwen3_5ForCausalLM
+        if not math.isfinite(presence_penalty):
+            raise ValueError("presence_penalty must be finite")
+        self.presence_penalty = presence_penalty
         self.torch = _cuda()
         self.generation_context = nullcontext
         verify_weights(path)
@@ -48,9 +66,11 @@ class TransformersModel:
         self.torch.manual_seed(seed)
         prompt = self.torch.tensor([ids], dtype=self.torch.long, device="cuda")
         time_limit = {} if cutoff is None else {"max_time": max(0.001, cutoff - time.time())}
+        processors = ([PresencePenaltyLogitsProcessor(len(ids), self.presence_penalty)]
+                      if self.presence_penalty else None)
         with self.torch.inference_mode(), self.generation_context():
             whole = self.model.generate(input_ids=prompt, attention_mask=self.torch.ones_like(prompt),
-                                        streamer=clock, do_sample=True, max_new_tokens=limit, eos_token_id=eos,
+                                        logits_processor=processors, streamer=clock, do_sample=True, max_new_tokens=limit, eos_token_id=eos,
                                         pad_token_id=self.model.generation_config.pad_token_id, **SAMPLING, **time_limit)
         output = whole[0, len(ids):].tolist()
         if clock.count != len(output):

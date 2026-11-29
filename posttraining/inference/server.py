@@ -11,7 +11,7 @@ import time
 import traceback
 
 from posttraining.inference import (EVALUATION_CONTEXTS, EVALUATION_GENERATIONS,
-                                   MAX_CONTEXT, MAX_GENERATION, SAMPLING, output_budget)
+                                   MAX_CONTEXT, MAX_GENERATION, SAMPLING, output_budget, system_fingerprint, validate_generation_budget)
 from posttraining.inference.cuda import TransformersModel
 from posttraining.inference.weights import MANIFEST
 from posttraining.sft import adapter
@@ -24,16 +24,19 @@ def rejection(code):
 
 class Student:
     def __init__(self, model_path, adapter_dir, log, context_tokens=MAX_CONTEXT,
-                 generation_tokens=MAX_GENERATION, *, v2=False, unmerged=False):
+                 generation_tokens=MAX_GENERATION, *, v2=False, unmerged=False, presence_penalty=0.0):
+        validate_generation_budget(context_tokens, generation_tokens)
         self.v2 = v2
         self.tokenizer = adapter.load_tokenizer(model_path)
-        self.engine = TransformersModel(model_path, adapter_dir, **({"attention": "sdpa"} if v2 else {}))
+        self.engine = TransformersModel(model_path, adapter_dir, attention="sdpa" if v2 else None,
+                                        presence_penalty=presence_penalty)
         self.name = "qwen35-2b-sft" if adapter_dir else "qwen35-2b-base"
         base_revision = json.loads(MANIFEST.read_bytes())["revision"]
         self.fingerprint = self.engine.load_info.get("adapter", {}).get("weights_sha256")
         self.info = {
             "status": "ready", "model": self.name, "base_revision": base_revision,
-            "adapter_sha256": self.fingerprint, "sampling": SAMPLING, "thinking": True,
+            "adapter_sha256": self.fingerprint, "sampling": {**SAMPLING, "presence_penalty": presence_penalty}, "thinking": True,
+            "system_fingerprint": system_fingerprint(self.fingerprint or base_revision, presence_penalty),
             "budgets": {"context_tokens": context_tokens, "generation_tokens": generation_tokens,
                         "episode_tokens": None},
             "seed_rule": "uint32_be(sha256(task_id/turn)[:4])",
@@ -71,8 +74,14 @@ class Student:
             return rejection("invalid_task_cutoff")
         if not all((task, lease, request_id)) or not math.isfinite(cutoff):
             return rejection("missing_task_identity")
+        penalty = self.info["sampling"]["presence_penalty"]
         if (body.get("model") != self.name or body.get("stream") or
                 body.get("n", 1) != 1 or body.get("temperature") != SAMPLING["temperature"]):
+            return rejection("unexpected_request_configuration")
+
+        if "presence_penalty" in body and (
+            type(body["presence_penalty"]) not in (int, float) or body["presence_penalty"] != penalty
+        ):
             return rejection("unexpected_request_configuration")
 
         # All calls to this model share one CUDA engine and manual sampling seed.
@@ -90,6 +99,7 @@ class Student:
             seed = int.from_bytes(hashlib.sha256(f"{task}/{turn}".encode()).digest()[:4], "big")
             audit = {"model": self.name, "task_id": task, "lease": lease, "turn": turn, "seed": seed,
                      "request_id": request_id, "body_sha256": body_sha256,
+                     "presence_penalty": penalty, "system_fingerprint": self.info["system_fingerprint"],
                      "spent_before": episode["spent"], "received_at": time.time()}
             if getattr(self, "v2", False):
                 audit["expected_input_ids_sha256"] = headers.get("X-Student-Expected-Prefix")
@@ -152,7 +162,7 @@ class Student:
                  "completion_tokens_details": {"reasoning_tokens": result["reasoning_tokens"]}}
         return 200, {
             "id": "student-" + audit["request_id"], "object": "chat.completion",
-            "created": int(time.time()), "model": self.name, "system_fingerprint": self.fingerprint or self.info["base_revision"],
+            "created": int(time.time()), "model": self.name, "system_fingerprint": self.info["system_fingerprint"],
             "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage,
         }
 
@@ -202,15 +212,23 @@ def main():
     parser.add_argument("--no-episode-token-limit", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--context-tokens", type=int, choices=EVALUATION_CONTEXTS, default=MAX_CONTEXT)
     parser.add_argument("--generation-tokens", type=int, choices=EVALUATION_GENERATIONS, default=MAX_GENERATION)
+    parser.add_argument("--presence-penalty", type=float, default=0.0, help="Logit penalty for tokens already generated this turn")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--log", type=Path, required=True)
     args = parser.parse_args()
     if args.unmerged and not (args.v2 and args.adapter):
         parser.error("--unmerged requires --v2 and --adapter")
+    if not math.isfinite(args.presence_penalty):
+        parser.error("--presence-penalty must be finite")
+    try:
+        validate_generation_budget(args.context_tokens, args.generation_tokens)
+    except ValueError as exc:
+        parser.error(str(exc))
     os.environ["HF_HUB_OFFLINE"] = "1"
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.student = Student(args.model, args.adapter, args.log, args.context_tokens, args.generation_tokens, v2=args.v2, unmerged=args.unmerged)
+        server.student = Student(args.model, args.adapter, args.log, args.context_tokens, args.generation_tokens, v2=args.v2,
+                                 unmerged=args.unmerged, presence_penalty=args.presence_penalty)
         print(json.dumps(server.student.info), flush=True)
         server.serve_forever()
 

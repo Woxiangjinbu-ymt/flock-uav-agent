@@ -83,7 +83,7 @@ def build_plan():
         },
         student={
             "base_revision": REVISION,
-            "sampling": SAMPLING,
+            "sampling": {**SAMPLING, "presence_penalty": 0.0},
             "thinking": True,
             "budgets": {
                 "context_tokens": FALLBACK_CONTEXT,
@@ -227,6 +227,10 @@ def verify_wave(root, plan, arm, wave, *, seal=False):
                     req["task_id"] in allowed and req.get("stop_reason") != "input_prefix_mismatch",
                     "Student prefix mismatch",
                 )
+                if "presence_penalty" in provider["sampling"]:
+                    require(req.get("presence_penalty") == provider["sampling"]["presence_penalty"]
+                            and req.get("system_fingerprint") == provider["system_fingerprint"],
+                            "Request and provider sampling settings differ")
                 if "input_ids_sha256" in req:
                     require(
                         req["input_ids_sha256"] == req["expected_input_ids_sha256"],
@@ -335,7 +339,11 @@ def run_wave(root, plan, arm, wave, model_path, env, identity, check_device=None
                 "--model",
                 str(model_path),
                 "--context-tokens",
-                str(FALLBACK_CONTEXT),
+                str(plan["student"]["budgets"]["context_tokens"]),
+                "--generation-tokens",
+                str(plan["student"]["budgets"]["generation_tokens"]),
+                "--presence-penalty",
+                str(plan["student"]["sampling"].get("presence_penalty", 0.0)),
                 "--log",
                 str(lane / "requests.jsonl"),
             ]

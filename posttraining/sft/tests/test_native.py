@@ -154,7 +154,7 @@ def test_receipts_follow_runtime_ids_and_original_order(tok):
 @pytest.mark.parametrize("turns", [3, 12])
 def test_lease_call_ids_survive_window_trimming(tok, tmp_path, monkeypatch, turns):
     engine = Mock(load_info={})
-    monkeypatch.setattr(server, "TransformersModel", lambda *args: engine)
+    monkeypatch.setattr(server, "TransformersModel", lambda *args, **kwargs: engine)
     monkeypatch.setattr(adapter, "load_tokenizer", lambda path: tok)
     student = server.Student(None, None, tmp_path / "requests.jsonl")
     student.v2 = True  # Exercise the deployed request prefix check on CPU.

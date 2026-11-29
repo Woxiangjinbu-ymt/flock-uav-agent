@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from . import executor as rt, parallel
 from posttraining.inference import (HISTORICAL_EPISODE_TOKEN_LIMIT, EVALUATION_CONTEXTS, EVALUATION_GENERATIONS, FALLBACK_CONTEXT,
-                                   MAX_CONTEXT, MAX_GENERATION, SAMPLING)
+                                   MAX_CONTEXT, MAX_GENERATION, SAMPLING, system_fingerprint, validate_generation_budget)
 from posttraining.sft import adapter as student_adapter, benchmark, checkpoint
 
 NAME = "flockcue-student-a-validation-60"
@@ -65,8 +65,7 @@ def build_plan(*, uncapped=True, context_tokens=MAX_CONTEXT, generation_tokens=M
         raise ValueError("Unsupported validation context window")
     if generation_tokens not in EVALUATION_GENERATIONS or (not uncapped and generation_tokens != MAX_GENERATION):
         raise ValueError("Unsupported validation generation limit")
-    if context_tokens == FALLBACK_CONTEXT and generation_tokens != MAX_GENERATION:
-        raise ValueError("Conditional 48K reserves 2,048 tokens for generation")
+    validate_generation_budget(context_tokens, generation_tokens)
     training = rt.read_json(SFT_RESULT)
     release = rt.read_json(rt.ROOT / "datasets/sft/qwen35-2b-first-pass/manifest.json")
     if rt.digest(ROLES.read_bytes()) != release["scene_roles_sha256"]:
@@ -245,6 +244,12 @@ def check_provider(endpoint, arm, plan):
     if "adapter_config_digest" in student:
         expected["template_sha256"] = student_adapter.FILES["chat_template.jinja"]
     health = rt.API(endpoint.removesuffix("/v1"), "").call("GET", "/health", timeout=5)
+    # Older plans and their archived providers predate the zero-default setting.
+    if "presence_penalty" in student["sampling"] or "presence_penalty" in health.get("sampling", {}):
+        expected["sampling"] = {"presence_penalty": 0.0, **student["sampling"]}
+        expected["system_fingerprint"] = system_fingerprint(
+            expected["adapter_sha256"] or expected["base_revision"], expected["sampling"]["presence_penalty"]
+        )
     if any(k not in health or health[k] != v for k,v in expected.items()):
         raise ValueError(f"Student service does not match registered {arm} arm: {health!r}")
     return expected
