@@ -24,7 +24,7 @@ def rejection(code):
 
 class Student:
     def __init__(self, model_path, adapter_dir, log, context_tokens=MAX_CONTEXT,
-                 generation_tokens=MAX_GENERATION, *, v2=False):
+                 generation_tokens=MAX_GENERATION, *, v2=False, unmerged=False):
         self.v2 = v2
         self.tokenizer = adapter.load_tokenizer(model_path)
         self.engine = TransformersModel(model_path, adapter_dir, **({"attention": "sdpa"} if v2 else {}))
@@ -44,7 +44,15 @@ class Student:
             from posttraining.sft.v2.data import head
             guard_fallback()
             self.info.update(commit=head(), implementations=implementations(), merged_projections=0, device_pids=process_pids())
-            if adapter_dir:
+            if unmerged:
+                import torch
+                projections = [m for m in self.engine.model.modules() if hasattr(m, "lora_A") and hasattr(m, "lora_B")]
+                if len(projections) != 114 or any(
+                    p.dtype != torch.float32 for m in projections for p in (m.lora_A, m.lora_B)
+                ):
+                    raise ValueError("Expected 114 active FP32 LoRA projections")
+                self.info.update(adapter_mode="unmerged", active_adapter_projections=len(projections))
+            elif adapter_dir:
                 cfg = self.engine.load_info["adapter"]
                 self.info["merged_projections"] = merge_lora(self.engine.model, cfg["alpha"] / cfg["rank"])
         self.log = log
@@ -180,16 +188,19 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--v2", action="store_true", help="Audit the input prefix and merge the inference adapter")
+    parser.add_argument("--unmerged", action="store_true", help="Keep v2 FP32 LoRA projections active during inference")
     parser.add_argument("--no-episode-token-limit", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--context-tokens", type=int, choices=EVALUATION_CONTEXTS, default=MAX_CONTEXT)
     parser.add_argument("--generation-tokens", type=int, choices=EVALUATION_GENERATIONS, default=MAX_GENERATION)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--log", type=Path, required=True)
     args = parser.parse_args()
+    if args.unmerged and not (args.v2 and args.adapter):
+        parser.error("--unmerged requires --v2 and --adapter")
     os.environ["HF_HUB_OFFLINE"] = "1"
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.student = Student(args.model, args.adapter, args.log, args.context_tokens, args.generation_tokens, v2=args.v2)
+        server.student = Student(args.model, args.adapter, args.log, args.context_tokens, args.generation_tokens, v2=args.v2, unmerged=args.unmerged)
         print(json.dumps(server.student.info), flush=True)
         server.serve_forever()
 

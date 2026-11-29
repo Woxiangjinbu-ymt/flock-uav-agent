@@ -31,6 +31,7 @@ from posttraining.sft.v2.data import (
     require,
     roles,
     run_directory,
+    verify_source,
 )
 
 from . import executor as rt
@@ -136,6 +137,8 @@ def verified_plan(root):
 def wave_identity(root, arm, wave):
     stage = root / "validation"
     cfg = rt.read_json(root / arm / CONFIG) if arm != "base" else None
+    unmerged = cfg is not None and (stage / "unmerged-inference.json").is_file()
+    registration = rt.read_json(stage / "registration.json")
     if cfg:
         require(
             rt.read_json(root / "summary.json")["adapters"][arm] == cfg,
@@ -145,17 +148,25 @@ def wave_identity(root, arm, wave):
             digest(root / arm / WEIGHTS) == cfg["weights_sha256"] and cfg["base_revision"] == REVISION,
             "Adapter identity",
         )
-        check = rt.read_json(stage / "merge-check.json")[arm]
-        require(
-            check["passed"] and check["weights"] == cfg["weights_sha256"] and check["commit"] == head(),
-            "Unchecked adapter",
-        )
+        if unmerged:
+            amendment = rt.read_json(stage / "unmerged-inference.json")
+            require(amendment["mode"] == "unmerged" and amendment["evaluation_commit"] == head()
+                    and amendment["training_commit"] == registration["commit"]
+                    and amendment["adapters"][arm] == cfg["weights_sha256"], "Unmerged adapter identity differs")
+        else:
+            check = rt.read_json(stage / "merge-check.json")[arm]
+            require(
+                check["passed"] and check["weights"] == cfg["weights_sha256"] and check["commit"] == head(),
+                "Unchecked adapter",
+            )
     return {
+        **({"adapter_mode": "unmerged", "amendment_sha256": digest(stage / "unmerged-inference.json"),
+            "training_commit": registration["commit"]} if unmerged else {}),
         "arm": arm,
         "wave": wave,
         "plan_sha256": digest(stage / "plan.json"),
-        "commit": head(),
-        "inference_environment_sha256": digest(stage / "environment.json"),
+        "commit": head() if cfg else registration["commit"],
+        "inference_environment_sha256": digest(stage / ("unmerged-environment.json" if unmerged else "environment.json")),
         "benchmark_sha256": digest(root / "benchmark.json"),
         "adapter": cfg,
     }
@@ -330,6 +341,8 @@ def run_wave(root, plan, arm, wave, model_path, env, identity, check_device=None
             ]
             if tag == "sft":
                 cmd += ["--adapter", str(root / arm)]
+                if identity.get("adapter_mode") == "unmerged":
+                    cmd.append("--unmerged")
             child = rt.Child(cmd, rt.ROOT, lane / "student.log", {**os.environ, "HF_HUB_OFFLINE": "1"})
             stack.callback(child.stop)
             deadline = time.monotonic() + 300
@@ -352,11 +365,15 @@ def run_wave(root, plan, arm, wave, model_path, env, identity, check_device=None
                 },
             }
             check_provider(url, tag, expected)
+            unmerged = identity.get("adapter_mode") == "unmerged"
+            if unmerged:
+                require(health.get("adapter_mode") == "unmerged" and health.get("active_adapter_projections") == 114,
+                        "Expected 114 active unmerged projections")
             require(
                 health["commit"] == head()
                 and health["implementations"] == env["machine"]["implementations"]
                 and health["template_sha256"] == TOKENIZER["chat_template.jinja"]
-                and health["merged_projections"] == (114 if tag == "sft" else 0),
+                and health["merged_projections"] == (114 if tag == "sft" and not unmerged else 0),
                 "Provider differs from registered model",
             )
             if check_device:
@@ -440,7 +457,35 @@ def paired(base, chosen):
     }
 
 
-def execute(root, model_path, phase):
+def verify_training_checkout(root, model_path, checkout):
+    """Verify the historical training, plan and base seals with their own clean source revision."""
+    stage = root / "validation"
+    registration = rt.read_json(stage / "registration.json")
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+    require(source == registration["commit"], "The supplied checkout differs from the registered training source")
+    verify = """
+from pathlib import Path
+import sys
+from posttraining.sft.v2.data import Pack, verify_source
+from posttraining.sft.v2.acceptance import accepted
+from runtime.student_validation_v2 import verified_base
+root, model = map(Path, sys.argv[1:])
+verify_source()
+accepted(root, model, Pack(root))
+verified_base(root)
+"""
+    subprocess.run([sys.executable, "-c", verify, str(root), str(model_path)], cwd=checkout,
+                   env={**os.environ, "PYTHONPATH": str(checkout)}, check=True)
+    rt.use_stage(stage)
+    plan = rt.read_json(stage / "plan.json")
+    expected = build_plan()
+    expected["commit"] = source
+    require(expected == plan and digest(stage / "plan.json") == registration["plan_sha256"],
+            "Current evaluation differs from the registered plan")
+    return plan
+
+
+def execute(root, model_path, phase, unmerged_from=None):
     import gc
 
     import torch
@@ -456,9 +501,16 @@ def execute(root, model_path, phase):
     stage = root / "validation"
     model_path = model_path.resolve()
     with exclusive(root):
-        plan = verified_plan(root)
-        pack = Pack(root)
-        accepted(root, model_path, pack)
+        if unmerged_from:
+            require(phase == "select", "Unmerged evaluation applies only to SFT selection")
+            verify_source()
+            plan = verify_training_checkout(root, model_path, unmerged_from.resolve())
+        else:
+            require(phase != "select" or not (stage / "unmerged-inference.json").exists(),
+                    "Resume this run with the registered unmerged mode")
+            plan = verified_plan(root)
+            pack = Pack(root)
+            accepted(root, model_path, pack)
         hw = machine()
         idle_gpu(hw)
         ctx_python = os.environ.get(
@@ -482,7 +534,21 @@ def execute(root, model_path, phase):
             "inference_packages": sorted((d.metadata["Name"], d.version) for d in metadata.distributions()),
         }
         env["inference_packages"] = [list(x) for x in env["inference_packages"]]
-        same_or_save(stage / "environment.json", {**env, "machine": comparable(hw)})
+        environment = {**env, "machine": comparable(hw)}
+        if unmerged_from:
+            require({**environment, "commit": plan["commit"]} == rt.read_json(stage / "environment.json"),
+                    "Inference environment differs from the frozen baseline")
+            summary = rt.read_json(root / "summary.json")
+            require(summary["commit"] == plan["commit"] and summary["updates"] == 1267,
+                    "Training summary differs from the registered run")
+            same_or_save(stage / "unmerged-inference.json", {
+                "mode": "unmerged", "training_commit": plan["commit"], "evaluation_commit": head(),
+                "plan_sha256": digest(stage / "plan.json"), "prior_merge_check_sha256": digest(stage / "merge-check.json"),
+                "adapters": {arm: summary["adapters"][arm]["weights_sha256"] for arm in ARMS[1:]},
+            })
+            same_or_save(stage / "unmerged-environment.json", environment)
+        else:
+            same_or_save(stage / "environment.json", environment)
 
         def wave(arm, w):
             return run_wave(
@@ -491,13 +557,15 @@ def execute(root, model_path, phase):
 
         if phase == "base":
             return [wave("base", w)["passed"] for w in (1, 2, 3)]
-        verified_base(root)
+        if not unmerged_from:
+            verified_base(root)
         require(rt.read_json(root / "summary.json")["updates"] == 1267, "Missing completed training")
         first = {}
         for arm in ARMS[1:]:
-            merge_check(root, model_path, arm, pack)
-            gc.collect()
-            torch.cuda.empty_cache()
+            if not unmerged_from:
+                merge_check(root, model_path, arm, pack)
+                gc.collect()
+                torch.cuda.empty_cache()
             first[arm] = wave(arm, 1)
         survivors = screen(first["epoch-1"], first["epoch-2"])
         groups = {arm: [r] for arm, r in first.items()}
@@ -540,6 +608,9 @@ def execute(root, model_path, phase):
                     "max": max(all_times),
                 },
             }
+        if unmerged_from:
+            score["adapter_mode"] = "unmerged"
+            score["amendment_sha256"] = digest(stage / "unmerged-inference.json")
         rt.save_json(stage / "selection.json", score)
         return score
 
@@ -549,13 +620,17 @@ def main():
     cli.add_argument("action", choices=("prepare", "base", "select"))
     cli.add_argument("--run", type=Path, required=True)
     cli.add_argument("--model", type=Path)
+    cli.add_argument("--unmerged-from", type=Path, metavar="TRAINING_CHECKOUT",
+                     help="Evaluate unmerged adapters against the baseline verified by the original checkout")
     args = cli.parse_args()
+    if args.unmerged_from and args.action != "select":
+        cli.error("--unmerged-from requires select")
     root = run_directory(args.run)
     if args.action != "prepare" and not args.model:
         cli.error("--model is required for a live evaluation")
     print(
         json.dumps(
-            prepare(root) if args.action == "prepare" else execute(root, args.model, args.action), indent=2
+            prepare(root) if args.action == "prepare" else execute(root, args.model, args.action, args.unmerged_from), indent=2
         )
     )
 
