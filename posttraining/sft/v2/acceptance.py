@@ -158,22 +158,25 @@ def idle_gpu(hw, allowed=()):
 
 
 @contextmanager
-def reference_ops():
+def reference_ops(*, recurrent=False):
     from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
 
     with ExitStack() as stack:
-        for name in ("torch_chunk_gated_delta_rule", "causal_conv1d_fn"):
+        names = FUNCTIONS if recurrent else ("torch_chunk_gated_delta_rule", "causal_conv1d_fn")
+        calls = dict.fromkeys(names, 0)
+        for name in names:
             fn = getattr(qwen, name)
             binding = getattr(fn, "_flockcue_binding", fn)
             ref = inspect.getclosurevars(binding).nonlocals["torch_function"]
             # The native wrapper filters optional kwargs before calling the implementation.
             keys = inspect.signature(ref).parameters
 
-            def call(*args, _ref=ref, _keys=keys, **kwargs):
+            def call(*args, _ref=ref, _keys=keys, _name=name, **kwargs):
+                calls[_name] += 1
                 return _ref(*args, **{k: v for k, v in kwargs.items() if k in _keys})
 
             stack.enter_context(patch.object(qwen, name, call))
-        yield
+        yield calls
 
 
 def representative(pack):
