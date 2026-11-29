@@ -169,11 +169,12 @@ def _decision(text, tools):
     return decision
 
 
-def parse_generation(tokenizer, generated, eos_ids, thinking, prepared, limit):
+def parse_generation(tokenizer, generated, eos_ids, thinking, prepared, limit, *, min_call_index=1):
     """Parse the unpadded, generated-only suffix as one indivisible message.
 
     Callers must remove batch padding using generation lengths before this call.
     ID 248044 can be either a real model EOS or padding; IDs alone cannot distinguish them.
+    min_call_index carries the lease's next ID across trimmed request histories.
     """
     ids = list(generated)
     terminated = bool(ids and ids[-1] in EOS_IDS and ids[-1] in eos_ids)
@@ -209,7 +210,7 @@ def parse_generation(tokenizer, generated, eos_ids, thinking, prepared, limit):
         decision = _decision(answer, prepared["tools"])
         message = history.attach_generated_decision(prepared, decision)["messages"][-1]
         used = {link["original_id"] for link in prepared["id_sidecar"]}
-        index = prepared["next_call_index"]
+        index = max(prepared["next_call_index"], min_call_index)
         for call in message.get("tool_calls", []):
             while f"call_{index}" in used:
                 index += 1

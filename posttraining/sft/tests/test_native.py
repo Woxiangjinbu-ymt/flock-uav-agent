@@ -2,11 +2,14 @@
 from copy import deepcopy
 import json
 import re
+from unittest.mock import Mock
 
 import pytest
 
 from posttraining.sft import adapter, history as tool_history
 from posttraining.sft.supervision import supervise
+from posttraining.inference import server
+from posttraining.trajectories.context_window import select_window, visible_messages
 
 TOOLS = [
     {"type": "function", "function": {"name": "get_drone_status", "parameters": {"type": "object",
@@ -146,6 +149,62 @@ def test_receipts_follow_runtime_ids_and_original_order(tok):
     assert renamed["input_ids"] == prompt["input_ids"]
     next_call = parse(tok, block("A"), prepared=prepared)["message"]["tool_calls"][0]
     assert next_call["id"] == "call_4"
+
+
+@pytest.mark.parametrize("turns", [3, 12])
+def test_lease_call_ids_survive_window_trimming(tok, tmp_path, monkeypatch, turns):
+    engine = Mock(load_info={})
+    monkeypatch.setattr(server, "TransformersModel", lambda *args: engine)
+    monkeypatch.setattr(adapter, "load_tokenizer", lambda path: tok)
+    student = server.Student(None, None, tmp_path / "requests.jsonl")
+    student.v2 = True  # Exercise the deployed request prefix check on CPU.
+    messages = [USER]
+
+    # This one-call suffix has a pinned token hash from the unmodified v2 renderer.
+    call = {"id": "call_1", "type": "function", "function": {
+        "name": "get_drone_status", "arguments": '{"input_json":{"drone_id":"A"}}'}}
+    suffix = [USER, {"role": "assistant", "content": "", "tool_calls": [call]},
+              {"role": "tool", "name": "get_drone_status", "tool_call_id": "call_1", "content": "ok"}]
+    baseline, _ = adapter.render(tok, suffix, TOOLS, True)
+    prefix_hash = "6c5c8a44dd9af1622495d633d8a13e3c09cb3548dbf2763404b2a076d8358a69"
+    limit = len(baseline["input_ids"])
+    for turn in range(1, turns + 1):
+        window = select_window(tok, messages, TOOLS, limit=limit if turn >= 3 else 30720)
+        visible = visible_messages(messages, window["start"])
+        body = {"model": student.name, "temperature": server.SAMPLING["temperature"],
+                "messages": visible, "tools": TOOLS}
+        headers = {"X-Student-Task": "example", "X-Student-Lease": "first",
+                   "X-Student-Request": str(turn), "X-Student-Cutoff": "9999999999",
+                   "X-Student-Expected-Prefix": window["ids_sha256"]}
+        body_hash = tool_history.sha(tool_history.canonical(body))
+        output = "</think>\n\n" + (block("A") + "\n" + block("B") if turn == 1 else block("A"))
+        engine.generate.return_value = {"generated_ids": tok.encode(output, add_special_tokens=False) + [248046],
+                                        "timing": {}, "peak_allocated_bytes": 0}
+        response = student.complete(body, headers, body_hash)
+        status, payload = response
+        assert status == 200
+        message = payload["choices"][0]["message"]
+        calls = message["tool_calls"]
+        assert [c["id"] for c in calls] == (["call_1", "call_2"] if turn == 1 else [f"call_{turn + 1}"])
+        if turn >= 3:
+            assert visible == [USER, *messages[-2:]]
+            assert engine.generate.call_args.args[0] == baseline["input_ids"]
+            assert window["ids_sha256"] == prefix_hash
+        assert student.complete(body, headers, body_hash) == response
+        assert engine.generate.call_count == turn
+        messages.append(message)
+        messages.extend({"role": "tool", "name": c["function"]["name"], "tool_call_id": c["id"],
+                         "content": "ok"} for c in calls)
+    assert len(tool_history.prepare_history(messages, TOOLS)["id_sidecar"]) == turns + 1
+    assert select_window(tok, messages, TOOLS, limit=limit)["ids_sha256"] == prefix_hash
+
+    # A second lease for the same task starts from its own public history.
+    body["messages"] = [USER]
+    headers.update({"X-Student-Lease": "second", "X-Student-Expected-Prefix":
+                    select_window(tok, [USER], TOOLS)["ids_sha256"]})
+    status, payload = student.complete(body, headers, tool_history.sha(tool_history.canonical(body)))
+    assert status == 200
+    assert payload["choices"][0]["message"]["tool_calls"][0]["id"] == "call_1"
 
 
 def test_receipt_binding_fails_closed_and_escapes_native_delimiters(tok):

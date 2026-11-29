@@ -80,6 +80,7 @@ class Student:
                 if episode["last_body"] != body_sha256:
                     return rejection("changed_request_on_retry")
                 return episode["last_response"]
+            episode.setdefault("next_call_index", 1)
             episode["turn"] += 1
             turn = episode["turn"]
             seed = int.from_bytes(hashlib.sha256(f"{task}/{turn}".encode()).digest()[:4], "big")
@@ -131,12 +132,17 @@ class Student:
                      timing=stats["timing"], peak_allocated_bytes=stats["peak_allocated_bytes"])
         if time.time() >= cutoff:
             return rejection("task_deadline")
-        result = adapter.parse_generation(self.tokenizer, generated, eos, True, prepared, limit)
+        result = adapter.parse_generation(self.tokenizer, generated, eos, True, prepared, limit,
+                                          min_call_index=episode["next_call_index"])
         audit["reasoning_tokens"] = result["reasoning_tokens"]
         if result["message"] is None:
             return rejection(result["anomalies"][0])
         message = result["message"]
-        finish = "tool_calls" if message.get("tool_calls") else "stop"
+        calls = message.get("tool_calls")
+        if calls:
+            # The parser assigns increasing IDs, skipping IDs already in the visible history.
+            episode["next_call_index"] = int(calls[-1]["id"].removeprefix("call_")) + 1
+        finish = "tool_calls" if calls else "stop"
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(generated),
                  "total_tokens": len(ids) + len(generated),
                  "completion_tokens_details": {"reasoning_tokens": result["reasoning_tokens"]}}
