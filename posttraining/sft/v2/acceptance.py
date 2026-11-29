@@ -37,7 +37,7 @@ FUNCTIONS = {
 }
 
 
-def implementations():
+def implementations(*, native_recurrent=None):
     from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
 
     result = {}
@@ -72,6 +72,8 @@ def implementations():
                 }
             else:
                 result[name] += " via " + entry
+    if native_recurrent is not None:
+        result["torch_recurrent_gated_delta_rule"] = native_recurrent.__module__ + "." + native_recurrent.__name__
     return result
 
 

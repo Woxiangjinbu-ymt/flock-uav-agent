@@ -12,7 +12,7 @@ from posttraining.inference.server import Student
 from posttraining.sft import adapter, history
 from posttraining.sft.v2 import acceptance
 from posttraining.sft.v2.data import digest, exclusive, head, require, run_directory, verify_source
-from runtime.executor import save_json
+from runtime.executor import read_json, save_json
 from runtime.student_validation import same_or_save
 
 
@@ -162,6 +162,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("inputs", "model", "adapter", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--attribution", type=Path, help="Verify the repair before P0.2, then benchmark paired throughput")
     args = parser.parse_args()
     verify_source()
     samples = read_samples(args.inputs)
@@ -178,13 +179,31 @@ def main():
                 "greedy_stop_through_step": 16, "budgets": [512, LIMIT], "same_prefix_logit_steps": POINTS,
                 "sampling_stop": "open think block at 2048 and token u8<0.4 on optimized, reference closes think",
                 "logits_reference_prefix": "identical archived continuation through the preceding token"}
+        if args.attribution:
+            from . import decode_repair
+            parent = read_json(args.attribution / "plan.json")
+            require(digest(args.attribution / "plan.json") == "b92563f622be95e6bf84c150bc9a916bc9654acdf037f01b6d813f526103e733"
+                    and hw == parent["hardware"], "Expected the frozen GPU and optimized training bindings")
+            changed = {k for k, v in hw["implementations"].items() if student.info["implementations"][k] != v}
+            require(changed == {"torch_recurrent_gated_delta_rule"}, "Expected exactly one inference binding change")
+            plan.update(step51_reference_sha256=decode_repair.TENSORS, step114_reference_sha256=decode_repair.CONFIRMATION,
+                        candidate="v2 deployed inference with native recurrent gated-delta", timing=decode_repair.TIMING_PLAN)
         same_or_save(out / "plan.json", plan)
         report = {"status": "running", "plan_sha256": digest(out / "plan.json"), "samples": []}
         def save():
             save_json(out / "result.json", report)
-            print(json.dumps({"status": report["status"], "samples_started": len(report["samples"]),
-                              "task": report["samples"][-1]["task"] if report["samples"] else None}), flush=True)
-        audit(student.engine.model, student.tokenizer, samples, report, save)
+            print(report["status"], [(s["task"], list(s)[-1]) for s in report["samples"]], flush=True)
+        if args.attribution:
+            row = next(r for r in samples if r["task"] == "4e811099")
+            if not decode_repair.check_step51(student.engine, row, args.attribution, out):
+                report.update(status="stopped", reason="step51_or_step114_repair_regression", task=row["task"])
+                save()
+                return
+            print("passed step 51 and step 114", flush=True)
+        with student.engine.generation_context():
+            audit(student.engine.model, student.tokenizer, samples, report, save)
+        if args.attribution and report["status"] == "passed":
+            decode_repair.benchmark(student.engine, samples, out)
 
 
 if __name__ == "__main__":

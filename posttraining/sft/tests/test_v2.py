@@ -184,3 +184,47 @@ def test_policy_uses_dense_case_and_long_oom():
     m["dense"]["on"]["peak_gib"] = 86
     with pytest.raises(ValueError, match="headroom"):
         acceptance.choose_policy(cases, m, 85, data)
+
+
+def test_native_recurrence_is_scoped_to_inference(monkeypatch):
+    import sys
+    from contextvars import Context
+    from types import SimpleNamespace
+
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+    from posttraining.sft.v2 import kernels
+
+    calls = []
+
+    def torch_function(query, key, value, **kwargs):
+        calls.append(("native", query.dtype, kwargs["use_qk_l2norm_in_kernel"]))
+        return value, kwargs["initial_state"]
+
+    def binding(query, key, value, **kwargs):
+        calls.append(("optimized", query.dtype, kwargs["use_qk_l2norm_in_kernel"]))
+        return value, kwargs["initial_state"]
+
+    def recurrent(*args, **kwargs):
+        return (binding if args else torch_function)(*args, **kwargs)
+
+    monkeypatch.setitem(sys.modules, "posttraining.sft.v2.gated_delta", SimpleNamespace(prefill=None))
+    monkeypatch.setattr(qwen, "torch_recurrent_gated_delta_rule", recurrent)
+    monkeypatch.setattr(qwen, "torch_chunk_gated_delta_rule", lambda *args: None)
+    kernels.install_gated_delta(qwen)
+    others = [n for n in acceptance.FUNCTIONS if n != "torch_recurrent_gated_delta_rule"]
+    installed = [getattr(qwen, n) for n in others]
+    x = torch.ones(1, 1, 1, 4, dtype=torch.bfloat16)
+
+    def update():
+        return qwen.torch_recurrent_gated_delta_rule(x, x, x, x, x, initial_state=x,
+                                                      output_final_state=True, use_qk_l2norm_in_kernel=True)
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with kernels.native_recurrent_decode():
+            update()
+            Context().run(update)
+            assert installed == [getattr(qwen, n) for n in others]
+            raise RuntimeError("interrupted")
+    update()
+    assert calls == [("native", torch.bfloat16, True), ("optimized", torch.float32, False),
+                     ("optimized", torch.float32, False)]

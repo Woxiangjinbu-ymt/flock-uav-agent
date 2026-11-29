@@ -1,4 +1,5 @@
 """Transformers BF16 text inference for Qwen3.5-2B on a single CUDA device."""
+from contextlib import nullcontext
 import json
 import time
 from . import SAMPLING
@@ -17,6 +18,7 @@ class TransformersModel:
     def __init__(self, path, adapter_dir=None, *, attention=None):
         from transformers import Qwen3_5ForCausalLM
         self.torch = _cuda()
+        self.generation_context = nullcontext
         verify_weights(path)
         loaded, report = Qwen3_5ForCausalLM.from_pretrained(str(path), local_files_only=True, dtype=self.torch.bfloat16,
                                                 trust_remote_code=False, use_safetensors=True,
@@ -46,7 +48,7 @@ class TransformersModel:
         self.torch.manual_seed(seed)
         prompt = self.torch.tensor([ids], dtype=self.torch.long, device="cuda")
         time_limit = {} if cutoff is None else {"max_time": max(0.001, cutoff - time.time())}
-        with self.torch.inference_mode():
+        with self.torch.inference_mode(), self.generation_context():
             whole = self.model.generate(input_ids=prompt, attention_mask=self.torch.ones_like(prompt),
                                         streamer=clock, do_sample=True, max_new_tokens=limit, eos_token_id=eos,
                                         pad_token_id=self.model.generation_config.pad_token_id, **SAMPLING, **time_limit)

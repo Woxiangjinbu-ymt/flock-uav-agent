@@ -371,7 +371,7 @@ def run_wave(root, plan, arm, wave, model_path, env, identity, check_device=None
                         "Expected 114 active unmerged projections")
             require(
                 health["commit"] == head()
-                and health["implementations"] == env["machine"]["implementations"]
+                and health["implementations"] == env["inference_implementations"]
                 and health["template_sha256"] == TOKENIZER["chat_template.jinja"]
                 and health["merged_projections"] == (114 if tag == "sft" and not unmerged else 0),
                 "Provider differs from registered model",
@@ -549,6 +549,11 @@ def execute(root, model_path, phase, unmerged_from=None):
             same_or_save(stage / "unmerged-environment.json", environment)
         else:
             same_or_save(stage / "environment.json", environment)
+
+        from posttraining.sft.v2.acceptance import implementations
+        from posttraining.sft.v2.kernels import native_recurrent_decode
+        with native_recurrent_decode() as native:
+            env["inference_implementations"] = implementations(native_recurrent=native)
 
         def wave(arm, w):
             return run_wave(

@@ -42,8 +42,12 @@ class Student:
         if v2:
             from posttraining.sft.v2.acceptance import guard_fallback, implementations, merge_lora, process_pids
             from posttraining.sft.v2.data import head
+            from posttraining.sft.v2.kernels import native_recurrent_decode
             guard_fallback()
-            self.info.update(commit=head(), implementations=implementations(), merged_projections=0, device_pids=process_pids())
+            self.engine.generation_context = native_recurrent_decode
+            with self.engine.generation_context() as native:
+                bindings = implementations(native_recurrent=native)
+            self.info.update(commit=head(), implementations=bindings, merged_projections=0, device_pids=process_pids())
             if unmerged:
                 import torch
                 projections = [m for m in self.engine.model.modules() if hasattr(m, "lora_A") and hasattr(m, "lora_B")]
