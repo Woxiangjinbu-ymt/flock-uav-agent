@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
 
 from posttraining.inference import SAMPLING
@@ -14,7 +14,7 @@ from posttraining.inference.server import Student
 from posttraining.sft import adapter
 from posttraining.sft.v2 import acceptance
 from posttraining.sft.v2.data import digest, exclusive, head, require, run_directory, verify_source
-from posttraining.sft.v2.decode_audit import PACK, WEIGHTS, difference, read_samples
+from posttraining.sft.v2.decode_audit import PACK, WEIGHTS, decode, difference, first_difference, read_samples
 from runtime.executor import read_json, save_json
 
 
@@ -79,6 +79,61 @@ def replay(model, row, prefix, mask):
     return capture, raw_logits, draws, counts
 
 
+@torch.inference_mode()
+def confirm_recurrent(model, row, old, out):
+    from transformers.generation.logits_process import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+
+    r = read_json(out / "result.json")
+    require(r["status"] == "complete" and digest(out / "plan.json") == r["plan_sha256"]
+            and digest(out / "step51.safetensors") == r["tensors_sha256"], "Unverified binding experiment")
+    require(not (out / "confirmation.json").exists(), "Preserve the existing confirmation")
+    weights = load_file(out / "step51.safetensors")
+    probabilities = {}
+    tokens = [old["optimized_ids"][50], old["reference_ids"][50]]
+    for mask in ("0000", "1111"):
+        raw = weights[f"{mask}.logits"].to(model.device).float()[None]
+        scaled = TemperatureLogitsWarper(SAMPLING["temperature"])(None, raw)
+        filtered = TopKLogitsWarper(SAMPLING["top_k"])(None, scaled)
+        before = torch.softmax(filtered, -1)[0]
+        final = torch.softmax(TopPLogitsWarper(SAMPLING["top_p"])(None, filtered), -1)[0]
+        require(torch.equal(final.cpu(), weights[f"{mask}.probs"]), "Reconstructed sampler differs")
+        probabilities[mask] = [{"id": t, "raw": raw[0,t].item(), "after_top_k_before_top_p": before[t].item(),
+                                "final": final[t].item()} for t in tokens]
+
+    name = OPS[-1]
+    optimized = getattr(qwen, name)
+    with acceptance.reference_ops(recurrent=True):
+        native = getattr(qwen, name)
+    layers = [i for i, typ in enumerate(model.config.layer_types) if typ == "linear_attention"]
+    local_errors = []
+
+    def compare(*args, **kwargs):
+        # Give the shadow call an independent copy of the exact same incoming cache.
+        reference = native(*args, **{**kwargs, "initial_state": kwargs["initial_state"].clone()})
+        actual = optimized(*args, **kwargs)
+        n = len(local_errors)
+        record = {"draw_step": 2 + n // len(layers), "layer_index": layers[n % len(layers)]}
+        for key, a, b in zip(("output", "state"), actual, reference, strict=True):
+            require(a.shape == b.shape and a.dtype == b.dtype, "Different operator ABI")
+            record[key] = {"dtype": str(a.dtype), "elements": a.numel(), "differ": (a != b).sum().item(),
+                           "max_abs": (a.float()-b.float()).abs().max().item()}
+        local_errors.append(record)
+        return actual
+
+    with patch.object(qwen, name, compare):
+        early, _, _ = decode(model, row, 4, sample=True)
+    require(len(local_errors) == 3 * len(layers) and early == old["optimized_ids"][:4], "Shadow call changed decode")
+    horizon = old["reference_ids"].index(248069) + 1
+    with mixed_ops("0001") as counts:
+        ids, _, _ = decode(model, row, horizon, sample=True)
+    confirmation = {"commit": head(), "factorial_result_sha256": digest(out / "result.json"),
+                    "sampling_probabilities": probabilities, "same_input_operator_errors": local_errors,
+                    "unforced_reference_recurrent_only": {"mask": "0001", "ids": ids, "seed": row["seed"],
+                        "reference_first_difference": first_difference(ids, old["reference_ids"][:horizon]),
+                        "first_think_end": ids.index(248069) + 1 if 248069 in ids else None, "operator_calls": counts}}
+    save_json(out / "confirmation.json", confirmation)
+
+
 def run(args, out):
     verify_source()
     require(digest(args.audit / "result.json") == PRIOR, "Unexpected parent audit")
@@ -98,6 +153,8 @@ def run(args, out):
     require(hw == parent["hardware"], "Hardware or library implementations differ from parent audit")
     student = Student(args.model, args.adapter, out / "requests.jsonl", 49152, 2048, v2=True, unmerged=True)
     require(student.fingerprint == WEIGHTS, "Loaded adapter differs")
+    if args.confirm_recurrent:
+        return confirm_recurrent(student.engine.model, row, old, out)
     require(not (out / "plan.json").exists(), "Preserve existing attribution run")
     masks = list(dict.fromkeys(["0000", "1111", "1100", "0011", *map("".join, itertools.product("01", repeat=4))]))
     plan = {"commit": head(), "prior_sha256": PRIOR, "pack_sha256": PACK, "hardware": hw, "provider": student.info,
@@ -149,6 +206,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("audit", "inputs", "model", "adapter", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--confirm-recurrent", action="store_true")
     args = parser.parse_args()
     out = run_directory(args.out)
     with exclusive(out):
