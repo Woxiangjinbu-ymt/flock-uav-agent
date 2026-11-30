@@ -147,13 +147,14 @@ def select_scenes(scenes):
     return [(name, scene) for name, scene in scenes if scene["id"] in ids]
 
 
-def make_plan(name, scenes):
+def make_plan(name, scenes, *, snapshot_dir=None):
     records = []
     with zipfile.ZipFile(ZIP) as z:
         for filename, scene in scenes:
             tasks = scene["tasks"]
             records.append({"id": scene["id"], "name": scene["name"], "file": filename,
-                            "sha256": digest(z.read(filename)), "family": scene["task_type"],
+                            "sha256": digest(z.read(filename) if snapshot_dir is None else (snapshot_dir / filename).read_bytes()),
+                            "family": scene["task_type"],
                             "tasks": [{"id": t["id"], "name": t["name"], "difficulty": t["difficulty"],
                                        "content_sha256": digest(t["content"].encode()),
                                        "leaves": leaves(t["execution_check_apis"])} for t in tasks]})
