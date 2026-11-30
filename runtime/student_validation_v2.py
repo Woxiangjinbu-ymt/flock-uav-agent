@@ -140,6 +140,7 @@ def wave_identity(root, arm, wave):
     cfg = rt.read_json(root / arm / CONFIG) if arm != "base" else None
     unmerged = cfg is not None and (stage / "unmerged-inference.json").is_file()
     registration = rt.read_json(stage / "registration.json")
+    merge_evidence = {}
     if cfg:
         require(
             rt.read_json(root / "summary.json")["adapters"][arm] == cfg,
@@ -154,6 +155,16 @@ def wave_identity(root, arm, wave):
             require(amendment["mode"] == "unmerged" and amendment["evaluation_commit"] == head()
                     and amendment["training_commit"] == registration["commit"]
                     and amendment["adapters"][arm] == cfg["weights_sha256"], "Unmerged adapter identity differs")
+        elif "r0_audit_sha256" in registration:
+            audit_path = stage / "r0-merge-audit.json"
+            audit = rt.read_json(audit_path)
+            probe = audit["samples"]["8000"]["C"]
+            require(arm == "epoch-3" and wave == 3 and registration["evaluation_commit"] == head()
+                    and registration["r0_audit_sha256"] == digest(audit_path)
+                    and audit["weights"] == cfg["weights_sha256"] and len(audit["projections"]) == 186
+                    and audit["r02_allowed"] and probe["logits_max_abs"] <= 1 and probe["greedy_matches_16"] == 16,
+                    "R0 merge audit does not qualify this A60 evaluation")
+            merge_evidence = {"adapter_mode": "merged_bf16", "r0_audit_sha256": registration["r0_audit_sha256"]}
         else:
             check = rt.read_json(stage / "merge-check.json")[arm]
             require(
@@ -165,6 +176,7 @@ def wave_identity(root, arm, wave):
             "training_commit": registration["commit"]} if unmerged else {}),
         "arm": arm,
         "wave": wave,
+        **merge_evidence,
         "plan_sha256": digest(stage / "plan.json"),
         "commit": head() if cfg else registration["commit"],
         "inference_environment_sha256": digest(stage / ("unmerged-environment.json" if unmerged else "environment.json")),
