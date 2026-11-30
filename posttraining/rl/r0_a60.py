@@ -14,6 +14,8 @@ from runtime import executor as rt
 from runtime import student_validation_v2 as validation
 from runtime.student_validation import deployment_packages, same_or_save
 
+from .r0_report import report
+
 PLAN = "7593eeedd57cf0141854e79d31527f865f22f2b0be3892be3a6b1e0371764407"
 
 
@@ -67,9 +69,10 @@ def evaluate(root, baseline, audit):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("output", "baseline", "audit"):
+    for name in ("output", "baseline", "audit", "p0b"):
         parser.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     with exclusive(args.output):
         evaluate(args.output.resolve(), args.baseline.resolve(), args.audit.resolve())
+        report(args.output, args.baseline, args.p0b)

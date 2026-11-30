@@ -73,7 +73,10 @@ def collect(wave):
     return summary, rows
 
 
-def report(output, waves):
+def report(output, unmerged, p0b):
+    waves = {"p0b": p0b / "validation/epoch-2/wave-3",
+             "unmerged": unmerged / "validation/epoch-3/wave-3",
+             "merged": output / "validation/epoch-3/wave-3"}
     arms, pairs = {}, {}
     for name, wave in waves.items():
         arms[name], pairs[name] = collect(wave)
@@ -103,6 +106,4 @@ if __name__ == "__main__":
     for name in ("output", "unmerged", "p0b"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
-    report(args.output, dict(p0b=args.p0b / "validation/epoch-2/wave-3",
-                             unmerged=args.unmerged / "validation/epoch-3/wave-3",
-                             merged=args.output / "validation/epoch-3/wave-3"))
+    report(args.output, args.unmerged, args.p0b)
