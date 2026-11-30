@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 from posttraining.inference import FALLBACK_CONTEXT, MAX_GENERATION, SAMPLING
 from posttraining.sft.adapter import FILES as TOKENIZER
 from posttraining.sft.adapter import REVISION
+from posttraining.sft.benchmark import PROJECTION_COUNTS
 from posttraining.sft.checkpoint import CONFIG, WEIGHTS
 from posttraining.sft.v2.data import (
     Pack,
@@ -374,14 +375,17 @@ def run_wave(root, plan, arm, wave, model_path, env, identity, check_device=None
             }
             check_provider(url, tag, expected)
             unmerged = identity.get("adapter_mode") == "unmerged"
+            scope = (identity["adapter"] or {}).get("target_scope", "attn")
+            count = PROJECTION_COUNTS[scope] if tag == "sft" else 0
             if unmerged:
-                require(health.get("adapter_mode") == "unmerged" and health.get("active_adapter_projections") == 114,
-                        "Expected 114 active unmerged projections")
+                require(health.get("adapter_mode") == "unmerged" and health.get("active_adapter_projections") == count
+                        and health.get("target_scope", "attn") == scope,
+                        f"Expected {count} active unmerged {scope} projections")
             require(
                 health["commit"] == head()
                 and health["implementations"] == env["inference_implementations"]
                 and health["template_sha256"] == TOKENIZER["chat_template.jinja"]
-                and health["merged_projections"] == (114 if tag == "sft" and not unmerged else 0),
+                and health["merged_projections"] == (0 if unmerged else count),
                 "Provider differs from registered model",
             )
             if check_device:
