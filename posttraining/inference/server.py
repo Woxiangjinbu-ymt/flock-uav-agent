@@ -127,6 +127,9 @@ class Student:
             episode.update(last_id=request_id, last_body=body_sha256, last_response=response)
             return response
 
+    def sample(self, ids, limit, eos, cutoff, audit):
+        return self.engine.generate(ids, limit, audit["seed"], eos, cutoff=cutoff)
+
     def generate(self, body, episode, cutoff, audit):
         if time.time() >= cutoff:
             return rejection("task_deadline")
@@ -146,7 +149,7 @@ class Student:
             return rejection("task_deadline")
 
         eos = sorted(adapter.EOS_IDS)
-        stats = self.engine.generate(ids, limit, audit["seed"], eos, cutoff=cutoff)
+        stats = self.sample(ids, limit, eos, cutoff, audit)
         generated = stats["generated_ids"]
         episode["spent"] += len(ids) + len(generated)
         audit.update(generated_ids=generated, completion_tokens=len(generated),

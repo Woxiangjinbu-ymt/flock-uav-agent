@@ -255,6 +255,10 @@ def run_scene(r, attempt, plan, selected, directory, key, stop_event, events):
                             {**env, "REPRO_ADMIN_KEY": admin_key, "REPRO_INSTANCE_ID": server_id,
                              "REPRO_SERVER_LOG_DIR": str(directory / "server-traces")})
             r.wait_ready(server, api, "/version", stop_event=stop_event, instance_id=server_id)
+            preparation = {}
+            if plan["protocol"].get("freeze_initial_snapshot"):
+                preparation["freeze_initial_snapshot"] = True
+                api.call("POST", "/_reproduction/prepare", preparation)
             scene = r.read_json(r.DATA / selected["file"])
             if r.digest((r.DATA / selected["file"]).read_bytes()) != selected["sha256"]:
                 raise ValueError("Scene data changed during execution")
@@ -275,7 +279,7 @@ def run_scene(r, attempt, plan, selected, directory, key, stop_event, events):
             prefix = directory / task["id"]
             current_row["status"] = "preparing"
             checkpoint()
-            api.call("POST", "/_reproduction/prepare", {})
+            api.call("POST", "/_reproduction/prepare", preparation)
             r.save_json(str(prefix) + ".before.json", r.prepare_task(api, scene, plan["protocol"], stop_event))
             if plan["name"] in r.TEACHER_PLANS:
                 initial, details = r.upstream_evaluate(api, task["execution_check_apis"], scene["id"])

@@ -55,7 +55,10 @@ class TaskGate:
         if operation == "prepare":
             if self.open or self.active:
                 return JSONResponse({"error": "previous task not drained"}, status_code=409)
-            self.simulation.resume()
+            if body.get("freeze_initial_snapshot"):
+                self.simulation.pause()
+            else:
+                self.simulation.resume()
             return JSONResponse({"ready": True})
         if operation == "open":
             seconds = float(body["timeout_seconds"])
