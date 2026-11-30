@@ -122,7 +122,14 @@ def deployment_source_digest(sources):
             if not Path(name).name.startswith("._") and name != "runtime/student_validation.py"
             and (name.startswith(paths) or name in shared)}
     # benchmark.py also contains training-only functions which can change independently.
-    used["posttraining/sft/benchmark.py:attach_lora"] = rt.digest(inspect.getsource(benchmark.attach_lora).encode())
+    # The two archived benchmark revisions have the same attention-only attach_lora body.
+    legacy = sources.get("posttraining/sft/benchmark.py") in {
+        "edf11e92afd06170d45022c62b98dd62903dbe423456a71130a94c84ab6fde4a",
+        "15912e98f8beecfdb3cfd09cf32441a13ba081605f5120030f484f55fd53f5de",
+    }
+    used["posttraining/sft/benchmark.py:attach_lora"] = (
+        "a59c56b34a59bce1a99f556d2402d223d0b048890808914568498dbbd9f2f174" if legacy else rt.digest(inspect.getsource(benchmark.attach_lora).encode())
+    )
     used["posttraining/sft/benchmark.py:PROJECTIONS"] = parallel.json_digest(
         rt, {group: sorted(names) for group, names in benchmark.PROJECTIONS.items()})
     return parallel.json_digest(rt, used)

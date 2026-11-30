@@ -1,0 +1,86 @@
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+from posttraining.inference.cuda import TransformersModel
+from posttraining.rl.demo import SAMPLER, initial_state
+from posttraining.rl.objective import action_logps, adapter_parameters, terms
+from posttraining.rl.pool import plan_for, train_scenes
+from posttraining.sft.benchmark import attach_lora
+from posttraining.sft.v2.data import roles
+from runtime import executor as rt
+import zipfile
+
+
+def tiny(layers):
+    cfg = Qwen3_5TextConfig(vocab_size=8, hidden_size=16, intermediate_size=24, head_dim=8,
+                            num_hidden_layers=len(layers), num_attention_heads=2,num_key_value_heads=1,
+                            linear_key_head_dim=8,linear_value_head_dim=8,linear_num_key_heads=1,
+                            linear_num_value_heads=1, layer_types=layers, pad_token_id=0)
+    return Qwen3_5ForCausalLM(cfg).eval()
+
+
+@pytest.mark.parametrize("mlp,expected", [(False,228),(True,372)])
+def test_adapter_coverage(mlp, expected):
+    model = tiny((["linear_attention"]*3 + ["full_attention"])*6)
+    attach_lora(model, 2, 4, include_mlp=mlp)
+    assert len(adapter_parameters(model, "attn_mlp" if mlp else "attn")) == expected
+
+
+def test_streamed_penalized_logps_match_replay():
+    model = tiny(["full_attention"])
+    wrapper = TransformersModel.__new__(TransformersModel)
+    class Cpu:
+        cuda = SimpleNamespace(reset_peak_memory_stats=lambda:None,max_memory_reserved=lambda:0,max_memory_allocated=lambda:0)
+        def __getattr__(self, key):
+            return getattr(torch,key)
+        def tensor(self, data, **kwargs):
+            return torch.tensor(data, **{**kwargs, "device":"cpu"})
+    wrapper.torch, wrapper.model = Cpu(), model
+    wrapper.presence_penalty, wrapper.generation_context = 1.5, nullcontext
+    data = wrapper.generate([3,4,3],16,123,[],sampling=SAMPLER,record_logprobs=True)
+    tokens = data["generated_ids"]
+    assert len(tokens)==16 and len(set(tokens)) < len(tokens)
+    ids = torch.tensor([[3,4,3]+tokens])
+    replay = action_logps(model, ids, 3)
+    assert (replay-torch.tensor(data["sample_logprobs"])).abs().max().item() < 1e-4
+
+
+def test_batch_token_normalization_and_reference_kl():
+    logps=torch.zeros(5, requires_grad=True)
+    old=torch.zeros(5)
+    advantage=torch.tensor([1.,1.,-1.,-1.,-1.])
+    policy,kl,clipped=terms(logps,old,old,advantage)
+    assert torch.equal(kl,old) and not clipped.any()
+    (policy.sum()/5).backward()
+    torch.testing.assert_close(logps.grad,-advantage/5)
+    _,kl,_=terms(logps,old,torch.tensor([-.3,.1,-.2,0.,.6]),advantage)
+    assert (kl>=0).all() and (kl>0).sum()==4
+
+
+def test_only_train_zip_members_and_nonfirst_snapshot(tmp_path):
+    split=roles()
+    allowed={r["source_file"] for r in split if r["role"]=="train"}
+    visited=[]
+    with zipfile.ZipFile(rt.ZIP) as archive:
+        class Guard:
+            def read(self, name):
+                assert name in allowed
+                visited.append(name)
+                return archive.read(name)
+        scenes={s["id"]:s for _,s in train_scenes(Guard(),split)}
+    assert len(visited)==len(set(visited))==51
+    sid="0567e470"
+    original=scenes[sid]
+    k=next(i for i,t in enumerate(original["tasks"]) if t["id"]=="d7626c44")
+    assert k>0
+    for i in range(2):
+        root=tmp_path/str(i)
+        plan=plan_for(root,scenes,[dict(scene=sid,task="d7626c44",k=k)])
+        scene=rt.read_json(root/"scenes"/plan["sessions"][0]["file"])
+        assert scene["tasks"]==[original["tasks"][k]]
+        assert {**scene,"tasks":original["tasks"]}==original
+        assert initial_state(scene)==initial_state(original) and plan["protocol"]["freeze_initial_snapshot"]

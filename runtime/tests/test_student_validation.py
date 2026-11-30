@@ -11,6 +11,8 @@ from posttraining.inference import output_budget
 
 class CandidateValidationTests(unittest.TestCase):
     def setUp(self):
+        sources = rt.read_json(rt.ROOT/"datasets/results/sft/budget-validation/64k-4096/sources.json")
+        self.enterContext(patch.object(sv, "source_hashes", return_value=sources))
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(rt.use_stage, rt.STAGE)

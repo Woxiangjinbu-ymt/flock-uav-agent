@@ -94,7 +94,7 @@ class TransformersModel:
             processors.append(clock)
         with self.torch.inference_mode(), self.generation_context():
             whole = self.model.generate(input_ids=prompt, attention_mask=self.torch.ones_like(prompt),
-                                        logits_processor=processors, streamer=clock, do_sample=True, max_new_tokens=limit, eos_token_id=eos,
+                                        logits_processor=processors or None, streamer=clock, do_sample=True, max_new_tokens=limit, eos_token_id=eos,
                                         pad_token_id=self.model.generation_config.pad_token_id, **sampling, **time_limit)
         output = whole[0, len(ids):].tolist()
         if clock.count != len(output):
