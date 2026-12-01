@@ -20,7 +20,7 @@ from runtime.executor import read_json, save_json
 from runtime.student_validation import same_or_save
 
 from .demo import SAMPLER, sample_groups
-from .objective import BETA, CLIP, active_samples, adapter_parameters, cache_reference, update
+from .objective import BETA, CLIP, active_samples, adapter_parameters, cache_reference, merge_for_replay, update
 from .pool import batches, build, plan_for, smoke_candidates
 from .r0_merge_audit import WEIGHTS as INITIAL
 
@@ -53,6 +53,7 @@ def train_step(args, current, active, step, target):
     torch.cuda.reset_peak_memory_stats()
     model = load_text_model(args.model).eval()
     cfg = load_adapter(model, args.adapter, REVISION)
+    merge_for_replay(model, cfg["alpha"] / cfg["rank"])
     cache_reference(model, active, "cuda")
     if current != args.adapter:
         weights = load_file(current/WEIGHTS)

@@ -7,7 +7,7 @@ from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from posttraining.inference.cuda import TransformersModel
 from posttraining.rl.demo import SAMPLER, initial_state
-from posttraining.rl.objective import action_logps, adapter_parameters, terms
+from posttraining.rl.objective import action_logps, adapter_parameters, merge_for_replay, terms
 from posttraining.rl.pool import plan_for, train_scenes
 from posttraining.sft.benchmark import attach_lora
 from posttraining.sft.v2.data import roles
@@ -28,6 +28,30 @@ def test_adapter_coverage(mlp, expected):
     model = tiny((["linear_attention"]*3 + ["full_attention"])*6)
     attach_lora(model, 2, 4, include_mlp=mlp)
     assert len(adapter_parameters(model, "attn_mlp" if mlp else "attn")) == expected
+
+
+def test_replay_merge_matches_rollout_and_differentiates_both_factors():
+    from copy import deepcopy
+    from posttraining.sft.v2.acceptance import merge_lora
+
+    model = tiny(["linear_attention", "full_attention"]).bfloat16().requires_grad_(False)
+    attach_lora(model, 2, 4, include_mlp=True)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(".lora_B"):
+                p.normal_(std=.01)
+    rollout = deepcopy(model)
+    merge_lora(rollout, 2.)
+    merge_for_replay(model, 2.)
+    ids = torch.tensor([[3, 5, 2, 3]])
+    current = action_logps(model, ids, 2)
+    assert torch.equal(current, action_logps(rollout, ids, 2))
+    current.sum().backward()
+    for name, p in model.named_parameters():
+        if name.endswith((".lora_A", ".lora_B")):
+            assert p.grad is not None and p.grad.isfinite().all() and p.grad.abs().sum() > 0
+        else:
+            assert p.grad is None
 
 
 def test_streamed_penalized_logps_match_replay():

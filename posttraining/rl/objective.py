@@ -94,6 +94,30 @@ def terms(current, old, reference, advantage):
     return policy, d.expm1() - d, (ratio - 1).abs() > CLIP
 
 
+class MergedProjection(torch.nn.Module):
+    """Use the rollout's rounded weight while differentiating its FP32 LoRA factors."""
+
+    def __init__(self, projection, scale):
+        super().__init__()
+        self.base = projection.base
+        self.lora_A = projection.lora_A
+        self.lora_B = projection.lora_B
+        self.scale = scale
+
+    @property
+    def weight(self):
+        return self.base.weight.float().addmm(self.lora_B, self.lora_A, alpha=self.scale).to(self.base.weight.dtype)
+
+    def forward(self, inputs):
+        return F.linear(inputs, self.weight, self.base.bias)
+
+
+def merge_for_replay(model, scale):
+    for name, layer in list(model.named_modules()):
+        if hasattr(layer, "lora_A"):
+            model.set_submodule(name, MergedProjection(layer, scale))
+
+
 def adapter_parameters(model, scope):
     from posttraining.sft.benchmark import PROJECTION_COUNTS
 
