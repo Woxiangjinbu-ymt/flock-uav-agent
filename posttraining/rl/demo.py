@@ -16,6 +16,8 @@ from posttraining.rl.objective import GROUP, decisions
 from posttraining.rl.r0_merge_audit import cache_lora_bf16
 from posttraining.sft.benchmark import PROJECTION_COUNTS
 from posttraining.sft.v2.data import digest, packed, require
+from posttraining.sft.adapter import render
+from posttraining.trajectories.rebuild import blob, rows
 from runtime import executor as rt, parallel
 from runtime.student_validation import launch_settings, same_or_save
 
@@ -45,6 +47,29 @@ def thinking_tokens(event):
         return count
     ids = event.get("generated_ids", [])
     return ids.index(248069) if 248069 in ids else len(ids)
+
+
+def verify_prefixes(logs, attempt, tokenizer):
+    deadline_prefixes = {}
+    for event in logs:
+        actual = event.get("input_ids_sha256")
+        if (actual is None and event["status"] == 422 and event["stop_reason"] == "task_deadline"
+                and "prompt_tokens" not in event and "generated_ids" not in event):
+            # The deadline check ran before tokenization. verify_scene has checked the wire archive's seal.
+            archive, = (attempt/"agent-traces/modelio").glob("*.jsonl")
+            for record in rows(archive):
+                if record["kind"] != "http_request":
+                    continue
+                encoded = record["data"]["body"]
+                if encoded["sha256"] == event["body_sha256"]:
+                    body = json.loads(blob(encoded))
+                    prompt, _ = render(tokenizer, body["messages"], body.get("tools", []), thinking=True)
+                    actual = rt.digest(packed(prompt["input_ids"]))
+                    deadline_prefixes[event["request_id"]] = actual
+                    break
+        if actual is None or actual != event["expected_input_ids_sha256"]:
+            return False, deadline_prefixes
+    return True, deadline_prefixes
 
 
 def initialize(lock, model, adapter):
@@ -92,6 +117,7 @@ def rollout(out, plan, scene, index, batch):
     lease = rt.read_json(attempt/(task+".window.json"))["lease"]
     n = sum(len(tokens) for _,tokens,_ in decisions(path,lease,task))
     logs = [json.loads(line) for line in path.read_text().splitlines()]
+    prefix_ok, deadline_prefixes = verify_prefixes(logs, attempt, student.tokenizer)
     errors = {x["stop_reason"] for x in logs if x["status"] == 422}
     terminal = row["job_id"] in parallel.terminal_http_jobs(attempt)
     window = rt.read_json(attempt/(task+".window.json"))
@@ -101,9 +127,11 @@ def rollout(out, plan, scene, index, batch):
                   scene_seal=digest(attempt/"complete.json"),reward=int(row["task_pass"] and not terminal and not row["agent_timed_out"]),
                   sim_pass=row["task_pass"],timeout=row["agent_timed_out"],truncated="generation_truncated" in errors,
                   format_error=bool({"tool_arguments","malformed_thinking"} & errors),turns=len(logs),
-                  prefix_ok=all(x.get("input_ids_sha256") is not None and x["input_ids_sha256"] == x["expected_input_ids_sha256"] for x in logs),
+                  prefix_ok=prefix_ok,
                   clean_fail=not(row["task_pass"] or terminal or row["agent_timed_out"] or row["agent_error"]),
                   thinking_tokens=sum(map(thinking_tokens,logs)),wall_seconds=close["closed_at"]-window["opened_at"])
+    if deadline_prefixes:
+        sample["deadline_prefixes_from_wire"] = deadline_prefixes
     same_or_save(lane/"rollout.json",sample)
     return sample
 

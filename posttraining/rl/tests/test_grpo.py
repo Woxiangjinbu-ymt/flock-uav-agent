@@ -1,12 +1,14 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
+import base64
+import json
 
 import pytest
 import torch
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from posttraining.inference.cuda import TransformersModel
-from posttraining.rl.demo import SAMPLER, initial_state, thinking_tokens
+from posttraining.rl.demo import SAMPLER, initial_state, thinking_tokens, verify_prefixes
 from posttraining.rl.objective import action_logps, adapter_parameters, terms
 from posttraining.rl.r0_merge_audit import cache_lora_bf16
 from posttraining.rl.pool import plan_for, train_scenes
@@ -70,6 +72,22 @@ def test_truncated_thinking_count_uses_generated_tokens():
     assert thinking_tokens({"reasoning_tokens": None, "generated_ids": [10] * 4096}) == 4096
     assert thinking_tokens({"reasoning_tokens": None, "generated_ids": [10, 248069, 11]}) == 1
     assert thinking_tokens({"reasoning_tokens": 0, "generated_ids": [10]}) == 0
+
+
+def test_pre_render_deadline_checks_original_http_body(tmp_path, monkeypatch):
+    wire = tmp_path/"agent-traces/modelio"
+    wire.mkdir(parents=True)
+    raw = b'{"messages":[1,2],"tools":[]}'
+    encoded = dict(base64=base64.b64encode(raw).decode(), length=len(raw), sha256=rt.digest(raw))
+    (wire/"trace.jsonl").write_text(json.dumps(dict(kind="http_request", data={"body":encoded})) + "\n")
+    monkeypatch.setattr("posttraining.rl.demo.render", lambda tok, messages, tools, thinking: ({"input_ids":messages}, None))
+    expected = rt.digest(b"[1,2]")
+    event = dict(status=422, stop_reason="task_deadline", request_id="late", body_sha256=rt.digest(raw),
+                 expected_input_ids_sha256=expected)
+    assert verify_prefixes([event], tmp_path, None) == (True, {"late":expected})
+    for change in ({"expected_input_ids_sha256":"wrong"}, {"body_sha256":"absent"}, {"generated_ids":[1]},
+                   {"input_ids_sha256":"wrong"}, {"stop_reason":"input_prefix_mismatch"}):
+        assert not verify_prefixes([{**event, **change}], tmp_path, None)[0]
 
 
 def test_tis_caps_negative_advantage_and_preserves_raw_diagnostics():
