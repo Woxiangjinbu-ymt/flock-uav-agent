@@ -24,6 +24,14 @@ from runtime.executor import save_json
 WEIGHTS = '504ccc4019001576f66186f149bae7d2421314bec0e000ca01e077595f1e5502'
 
 
+def cache_lora_bf16(model):
+    projections = [layer for layer in model.modules() if hasattr(layer, "lora_A")]
+    for layer in projections:
+        layer.lora_A = torch.nn.Parameter(layer.lora_A.bfloat16(), requires_grad=False)
+        layer.lora_B = torch.nn.Parameter(layer.lora_B.bfloat16(), requires_grad=False)
+    return len(projections)
+
+
 def prefixes(pack):
     spans = [(i, row, start) for i, (_, group) in enumerate(pack.sequences) for row, start, _ in group]
     selected = {}
@@ -148,10 +156,7 @@ def audit(args):
         cfg = load_adapter(model, args.adapter, REVISION)
         require((cfg['weights_sha256'], cfg['rank'], cfg['alpha']) == (WEIGHTS, 32, 64), 'Unexpected adapter')
         if arm == 'B':
-            for layer in model.modules():
-                if hasattr(layer, 'lora_A'):
-                    layer.lora_A = torch.nn.Parameter(layer.lora_A.bfloat16(), requires_grad=False)
-                    layer.lora_B = torch.nn.Parameter(layer.lora_B.bfloat16(), requires_grad=False)
+            cache_lora_bf16(model)
         if arm == 'C':
             report['projections'] = merge_stats(model, cfg['alpha']/cfg['rank'])
         models[arm] = model

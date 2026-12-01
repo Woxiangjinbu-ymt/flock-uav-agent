@@ -15,6 +15,7 @@ from posttraining.sft.v2.trainer import set_recompute
 TEMPERATURE = 0.6
 BETA = 0.02
 CLIP = 0.2
+TIS_MAX_RATIO = 2.0
 GROUP = 4
 
 
@@ -88,34 +89,12 @@ def action_logps(model, ids, start, *, temperature=TEMPERATURE, presence_penalty
 
 
 def terms(current, old, reference, advantage):
-    ratio = (current - old).exp()
+    log_ratio = current - old
+    raw_ratio = log_ratio.detach().exp()
+    ratio = log_ratio.clamp(max=math.log(TIS_MAX_RATIO)).exp()
     policy = -torch.minimum(advantage * ratio, advantage * ratio.clamp(1 - CLIP, 1 + CLIP))
     d = reference - current
-    return policy, d.expm1() - d, (ratio - 1).abs() > CLIP
-
-
-class MergedProjection(torch.nn.Module):
-    """Use the rollout's rounded weight while differentiating its FP32 LoRA factors."""
-
-    def __init__(self, projection, scale):
-        super().__init__()
-        self.base = projection.base
-        self.lora_A = projection.lora_A
-        self.lora_B = projection.lora_B
-        self.scale = scale
-
-    @property
-    def weight(self):
-        return self.base.weight.float().addmm(self.lora_B, self.lora_A, alpha=self.scale).to(self.base.weight.dtype)
-
-    def forward(self, inputs):
-        return F.linear(inputs, self.weight, self.base.bias)
-
-
-def merge_for_replay(model, scale):
-    for name, layer in list(model.named_modules()):
-        if hasattr(layer, "lora_A"):
-            model.set_submodule(name, MergedProjection(layer, scale))
+    return policy, d.expm1() - d, (raw_ratio - 1).abs() > CLIP, raw_ratio > TIS_MAX_RATIO
 
 
 def adapter_parameters(model, scope):
@@ -146,19 +125,20 @@ def update(model, params, optimizer, active, device):
     set_recompute(model, True)
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    log_ratios, clipped, policy_sum, kl_sum = [], 0, 0.0, 0.0
+    log_ratios, clipped, capped, policy_sum, kl_sum = [], 0, 0, 0.0, 0.0
     for s, a in active:
         cache = torch.load(Path(s["requests"]).with_name("reference-logps.pt"), weights_only=True)
         for (prompt, tokens, old), reference in zip(decisions(s["requests"], s["lease"], s["task"]), cache, strict=True):
             current = action_logps(model, torch.tensor([prompt + tokens], device=device), len(prompt))
             behavior = torch.tensor(old, device=device)
-            policy, kl, clip = terms(current, behavior, reference.to(device), a)
+            policy, kl, clip, cap = terms(current, behavior, reference.to(device), a)
             loss = (policy.sum() + BETA * kl.sum()) / n
             require(torch.isfinite(loss).item(), "Non-finite GRPO loss")
             loss.backward()
             policy_sum += policy.detach().sum().item()
             kl_sum += kl.detach().sum().item()
             clipped += int(clip.sum())
+            capped += int(cap.sum())
             log_ratios.append((current.detach() - behavior).abs().cpu())
 
     ratios = torch.cat(log_ratios)
@@ -172,5 +152,5 @@ def update(model, params, optimizer, active, device):
     return dict(effective_update=delta > 0, grad_norm=grad, adapter_delta_l2=delta,
                 changed_tensors=sum(x > 0 for x in changes), loss_clip=policy_sum/n, mean_kl=kl_sum/n,
                 loss_total=(policy_sum + BETA*kl_sum)/n, replayed_tokens=n, clipped_tokens=clipped,
-                clip_frac=clipped/n, max_abs_log_ratio=ratios.max().item(),
+                clip_frac=clipped/n, tis_capped_tokens=capped, tis_cap_frac=capped/n, max_abs_log_ratio=ratios.max().item(),
                 p95_abs_log_ratio=ratios.quantile(.95).item(), p50_abs_log_ratio=ratios.median().item())

@@ -7,7 +7,8 @@ from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from posttraining.inference.cuda import TransformersModel
 from posttraining.rl.demo import SAMPLER, initial_state
-from posttraining.rl.objective import action_logps, adapter_parameters, merge_for_replay, terms
+from posttraining.rl.objective import action_logps, adapter_parameters, terms
+from posttraining.rl.r0_merge_audit import cache_lora_bf16
 from posttraining.rl.pool import plan_for, train_scenes
 from posttraining.sft.benchmark import attach_lora
 from posttraining.sft.v2.data import roles
@@ -30,30 +31,6 @@ def test_adapter_coverage(mlp, expected):
     assert len(adapter_parameters(model, "attn_mlp" if mlp else "attn")) == expected
 
 
-def test_replay_merge_matches_rollout_and_differentiates_both_factors():
-    from copy import deepcopy
-    from posttraining.sft.v2.acceptance import merge_lora
-
-    model = tiny(["linear_attention", "full_attention"]).bfloat16().requires_grad_(False)
-    attach_lora(model, 2, 4, include_mlp=True)
-    with torch.no_grad():
-        for name, p in model.named_parameters():
-            if name.endswith(".lora_B"):
-                p.normal_(std=.01)
-    rollout = deepcopy(model)
-    merge_lora(rollout, 2.)
-    merge_for_replay(model, 2.)
-    ids = torch.tensor([[3, 5, 2, 3]])
-    current = action_logps(model, ids, 2)
-    assert torch.equal(current, action_logps(rollout, ids, 2))
-    current.sum().backward()
-    for name, p in model.named_parameters():
-        if name.endswith((".lora_A", ".lora_B")):
-            assert p.grad is not None and p.grad.isfinite().all() and p.grad.abs().sum() > 0
-        else:
-            assert p.grad is None
-
-
 def test_streamed_penalized_logps_match_replay():
     model = tiny(["full_attention"])
     wrapper = TransformersModel.__new__(TransformersModel)
@@ -73,15 +50,44 @@ def test_streamed_penalized_logps_match_replay():
     assert (replay-torch.tensor(data["sample_logprobs"])).abs().max().item() < 1e-4
 
 
+def test_cached_lora_preserves_unmerged_logits():
+    model = tiny(["linear_attention", "full_attention"]).bfloat16()
+    attach_lora(model, 2, 4, include_mlp=True)
+    ids = torch.tensor([[3, 5, 2, 3]])
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(".lora_B"):
+                p.normal_(std=.01)
+        reference = model(ids).logits
+        count = cache_lora_bf16(model)
+        assert torch.equal(reference, model(ids).logits)
+    factors = [p for name,p in model.named_parameters() if name.endswith((".lora_A", ".lora_B"))]
+    assert 2*count == len(factors) > 0
+    assert all(p.dtype == torch.bfloat16 and not p.requires_grad for p in factors)
+
+
+def test_tis_caps_negative_advantage_and_preserves_raw_diagnostics():
+    old = torch.tensor([-2., -2., -2., -1000.])
+    current = (old + torch.tensor([1., 1.5, 5., 1.]).log()).requires_grad_()
+    with torch.no_grad():
+        current[-1] = -1.
+    policy, _, clipped, capped = terms(current, old, current.detach(), -1.)
+    torch.testing.assert_close(policy, torch.tensor([1., 1.5, 2., 2.]))
+    assert clipped.tolist() == [False, True, True, True]
+    assert capped.tolist() == [False, False, True, True]
+    policy.sum().backward()
+    torch.testing.assert_close(current.grad, torch.tensor([1., 1.5, 0., 0.]))
+
+
 def test_batch_token_normalization_and_reference_kl():
     logps=torch.zeros(5, requires_grad=True)
     old=torch.zeros(5)
     advantage=torch.tensor([1.,1.,-1.,-1.,-1.])
-    policy,kl,clipped=terms(logps,old,old,advantage)
-    assert torch.equal(kl,old) and not clipped.any()
+    policy,kl,clipped,capped=terms(logps,old,old,advantage)
+    assert torch.equal(kl,old) and not clipped.any() and not capped.any()
     (policy.sum()/5).backward()
     torch.testing.assert_close(logps.grad,-advantage/5)
-    _,kl,_=terms(logps,old,torch.tensor([-.3,.1,-.2,0.,.6]),advantage)
+    _,kl,_,_=terms(logps,old,torch.tensor([-.3,.1,-.2,0.,.6]),advantage)
     assert (kl>=0).all() and (kl>0).sum()==4
 
 

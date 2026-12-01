@@ -19,8 +19,8 @@ from posttraining.sft.v2.data import digest, exclusive, head, require, run_direc
 from runtime.executor import read_json, save_json
 from runtime.student_validation import same_or_save
 
-from .demo import SAMPLER, sample_groups
-from .objective import BETA, CLIP, active_samples, adapter_parameters, cache_reference, merge_for_replay, update
+from .demo import ROLLOUT, SAMPLER, sample_groups
+from .objective import BETA, CLIP, TIS_MAX_RATIO, active_samples, adapter_parameters, cache_reference, update
 from .pool import batches, build, plan_for, smoke_candidates
 from .r0_merge_audit import WEIGHTS as INITIAL
 
@@ -53,7 +53,6 @@ def train_step(args, current, active, step, target):
     torch.cuda.reset_peak_memory_stats()
     model = load_text_model(args.model).eval()
     cfg = load_adapter(model, args.adapter, REVISION)
-    merge_for_replay(model, cfg["alpha"] / cfg["rank"])
     cache_reference(model, active, "cuda")
     if current != args.adapter:
         weights = load_file(current/WEIGHTS)
@@ -92,7 +91,8 @@ def measured_step(args, root, current, groups, step):
             update_info = train_step(args,current,active,step,checkpoint)
         metrics.update(update_info, skipped_zero_var=False)
     else:
-        metrics.update(effective_update=False, skipped_zero_var=True, replayed_tokens=0,step_train_seconds=0)
+        metrics.update(effective_update=False, skipped_zero_var=True, replayed_tokens=0,step_train_seconds=0,
+                       tis_capped_tokens=0, tis_cap_frac=0.)
     return metrics
 
 
@@ -120,7 +120,8 @@ def smoke(args, root, scenes, tasks):
     # Four groups per R2 batch. Charge the full observed per-group rollout and active-group replay time.
     replay = metrics["step_train_seconds"]
     projected = STEPS * (4 * elapsed/len(groups) + 4 * replay/max(1,metrics["active_groups"])) / 3600
-    gates = dict(nonzero=metrics["effective_update"], numerical=metrics.get("max_abs_log_ratio",float("inf"))<=0.15,
+    gates = dict(nonzero=metrics["effective_update"], numerical=metrics.get("p95_abs_log_ratio",math.inf)<=0.15
+                 and metrics.get("max_abs_log_ratio",math.inf)<=0.80, tis=metrics["tis_cap_frac"]<0.01,
                  clipping=metrics.get("clip_frac",1)<0.05, reference=metrics.get("mean_kl",1)<1e-3,
                  tensors=metrics.get("changed_tensors",0)==372, gradient=metrics.get("grad_norm",0)>0,
                  delta=metrics.get("adapter_delta_l2",0)>0, replay=metrics["replayed_tokens"]>0,
@@ -153,7 +154,8 @@ def formal(args, root, scenes, tasks):
     pool_file=root/"train_pool.json"
     same_or_save(pool_file,dict(seed=123,tasks=tasks))
     same_or_save(root/"registration.json",dict(pool_sha256=digest(pool_file),source_commit=head(),initial=INITIAL,
-                 steps=STEPS,group=4,batch=4,beta=BETA,clip=CLIP,sampling={**SAMPLER,"presence_penalty":1.5},
+                 steps=STEPS,group=4,batch=4,beta=BETA,clip=CLIP,tis_max_ratio=TIS_MAX_RATIO,**ROLLOUT,
+                 evaluation_adapter_mode="unmerged",sampling={**SAMPLER,"presence_penalty":1.5},
                  learning_rates=[learning_rate(i) for i in range(1,STEPS+1)]))
     log=root/"steps.jsonl"
     history=[json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
@@ -182,6 +184,11 @@ def formal(args, root, scenes, tasks):
         tmp.write_text("".join(json.dumps(r,allow_nan=False)+"\n" for r in history))
         os.replace(tmp,log)
         print(f"R2 batch {i}, effective steps {step}/{STEPS}",flush=True)
+        if metrics["effective_update"] and step == 8:
+            summary = {k:row[k] for k in ("batch","step","rollout_pass_rate","truncation_422_rate","timeout_rate",
+                       "mean_comp_tokens_per_turn","mean_kl","clip_frac","tis_cap_frac","adapter_delta_l2")}
+            save_json(root/"step-08-summary.json", summary)
+            print("R2 step 08", json.dumps(summary), flush=True)
     return dict(effective_steps=step,batches=len(history),stop_reason=stop_reason(history),steps_sha256=digest(log))
 
 
@@ -198,7 +205,8 @@ def main():
         require(args.resume or not (out/"source.json").exists(),"Use --resume for an existing campaign")
         require(digest(args.adapter/WEIGHTS)==INITIAL, "R0 epoch-3 checkpoint differs")
         same_or_save(out/"source.json",dict(commit=head(),adapter=INITIAL,pack=digest(args.pack/"manifest.json"),
-                                            mode="M1",rollout="merged_bf16",workers=4))
+                                            mode="M1",rollout=ROLLOUT["adapter_mode"],**ROLLOUT,
+                                            tis_max_ratio=TIS_MAX_RATIO,workers=4))
         try:
             idle_gpu(machine())
             scenes,tasks=build(args.pack)

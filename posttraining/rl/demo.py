@@ -1,4 +1,4 @@
-"""Run groups of four isolated simulator replicas against the same merged policy."""
+"""Run four isolated simulator replicas against the same unmerged policy."""
 
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
@@ -13,12 +13,15 @@ import time
 from posttraining.inference import FALLBACK_CONTEXT, SAMPLING
 from posttraining.inference.server import Handler, Student
 from posttraining.rl.objective import GROUP, decisions
+from posttraining.rl.r0_merge_audit import cache_lora_bf16
 from posttraining.sft.benchmark import PROJECTION_COUNTS
 from posttraining.sft.v2.data import digest, packed, require
 from runtime import executor as rt, parallel
 from runtime.student_validation import launch_settings, same_or_save
 
 SAMPLER = {**SAMPLING, "top_k": 0, "top_p": 1.0}
+ROLLOUT = dict(adapter_mode="unmerged_bf16_cache", active_adapter_projections=PROJECTION_COUNTS["attn_mlp"],
+               merged_projections=0)
 
 
 class RolloutStudent(Student):
@@ -39,10 +42,12 @@ def initial_state(state):
 def initialize(lock, model, adapter):
     global student
     parallel.STARTUP_LOCK = lock
-    student = RolloutStudent(model, adapter, None, 65536, 4096, v2=True, presence_penalty=1.5)
-    scope = student.info["target_scope"]
-    require(student.info["merged_projections"] == PROJECTION_COUNTS[scope], "Incomplete rollout merge")
-    student.info.update(sampling={**SAMPLER, "presence_penalty":1.5}, adapter_mode="merged_bf16",
+    student = RolloutStudent(model, adapter, None, 65536, 4096, v2=True, unmerged=True, presence_penalty=1.5)
+    cached = cache_lora_bf16(student.engine.model)
+    require(cached == student.info["active_adapter_projections"] == ROLLOUT["active_adapter_projections"]
+            and student.info["merged_projections"] == 0, "Expected an unmerged 186-projection rollout")
+    student.info["system_fingerprint"] += f":{ROLLOUT['adapter_mode']}:T=0.6:top_k=0:top_p=1"
+    student.info.update(sampling={**SAMPLER, "presence_penalty":1.5}, **ROLLOUT,
                         seed_rule="sha256(grpo-v1/batch/task/sample/turn)[:4]")
 
 
