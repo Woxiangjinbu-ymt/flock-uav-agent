@@ -4,10 +4,9 @@ import argparse
 from datetime import datetime, timezone
 import fcntl
 import json
-import os
 from pathlib import Path
-import select
 import subprocess
+import time
 
 
 def recovery_point(run):
@@ -27,6 +26,15 @@ def recovery_point(run):
     return batch, "batch can resume from disk"
 
 
+def process_start(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return None
+    # Field 3 is the state, field 22 is the immutable process start time.
+    return None if fields[0] == "Z" else fields[19]
+
+
 def supervise(run, pid):
     with (run / "supervisor.jsonl").open("a+") as log:
         fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -37,17 +45,13 @@ def supervise(run, pid):
             print(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), event=event, **fields)),
                   file=log, flush=True)
 
-        fd = os.pidfd_open(pid)
-        try:
-            argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
-            if "posttraining.rl.trainer" not in argv or Path(argv[argv.index("--out") + 1]).resolve() != run:
-                raise ValueError("PID does not train this run")
-            poll = select.poll()
-            poll.register(fd, select.POLLIN)
-            record("attached", pid=pid)
-            poll.poll()
-        finally:
-            os.close(fd)
+        start = process_start(pid)
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
+        if start is None or "posttraining.rl.trainer" not in argv or Path(argv[argv.index("--out") + 1]).resolve() != run:
+            raise ValueError("PID does not train this run")
+        record("attached", pid=pid)
+        while process_start(pid) == start:
+            time.sleep(2)
 
         while True:
             batch, reason = recovery_point(run)

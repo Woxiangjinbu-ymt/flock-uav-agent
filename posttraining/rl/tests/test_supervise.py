@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +21,7 @@ def test_resume_only_at_a_sample_boundary(tmp_path):
     assert recovery_point(tmp_path) == (None, "Non-finite GRPO loss")
 
 
-@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux trainer attachment")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux trainer attachment")
 def test_exit_starts_only_one_resume(tmp_path):
     (tmp_path / "run.sh").write_text('echo "$1" >> invocations\nexit 1\n')
     script = Path(__file__).resolve().parents[1] / "supervise.py"
