@@ -39,6 +39,14 @@ def initial_state(state):
                              for k in ("drones","targets","obstacles")}))
 
 
+def thinking_tokens(event):
+    count = event.get("reasoning_tokens")
+    if count is not None:
+        return count
+    ids = event.get("generated_ids", [])
+    return ids.index(248069) if 248069 in ids else len(ids)
+
+
 def initialize(lock, model, adapter):
     global student
     parallel.STARTUP_LOCK = lock
@@ -88,11 +96,6 @@ def rollout(out, plan, scene, index, batch):
     terminal = row["job_id"] in parallel.terminal_http_jobs(attempt)
     window = rt.read_json(attempt/(task+".window.json"))
     close = rt.read_json(attempt/(task+".barrier.json"))
-    def thought(event):
-        if "reasoning_tokens" in event:
-            return event["reasoning_tokens"]
-        ids = event.get("generated_ids",[])
-        return ids.index(248069) if 248069 in ids else len(ids)
     sample = dict(scene=scene["id"],task=task,index=index,lease=lease,tokens=n,requests=str(path),requests_sha256=digest(path),
                   snapshot_sha256=initial_state(rt.read_json(attempt/(task+".before.json"))),
                   scene_seal=digest(attempt/"complete.json"),reward=int(row["task_pass"] and not terminal and not row["agent_timed_out"]),
@@ -100,7 +103,7 @@ def rollout(out, plan, scene, index, batch):
                   format_error=bool({"tool_arguments","malformed_thinking"} & errors),turns=len(logs),
                   prefix_ok=all(x.get("input_ids_sha256") is not None and x["input_ids_sha256"] == x["expected_input_ids_sha256"] for x in logs),
                   clean_fail=not(row["task_pass"] or terminal or row["agent_timed_out"] or row["agent_error"]),
-                  thinking_tokens=sum(map(thought,logs)),wall_seconds=close["closed_at"]-window["opened_at"])
+                  thinking_tokens=sum(map(thinking_tokens,logs)),wall_seconds=close["closed_at"]-window["opened_at"])
     same_or_save(lane/"rollout.json",sample)
     return sample
 

@@ -96,11 +96,11 @@ def measured_step(args, root, current, groups, step):
     return metrics
 
 
-def sample(args, folder, scenes, tasks, adapter, seed_tag):
+def sample(args, folder, scenes, tasks, adapter, seed_tag, prior_seconds=0.):
     plan = plan_for(folder, scenes, tasks)
     start = time.monotonic()
     groups = sample_groups(folder,plan,args.model,adapter,seed_tag)
-    elapsed = time.monotonic()-start
+    elapsed = prior_seconds + time.monotonic()-start
     save_json(folder/"sampling.json",dict(seconds=elapsed,groups=groups))
     return groups, elapsed
 
@@ -149,11 +149,11 @@ def stop_reason(history):
         return "four depressed pass rates"
 
 
-def formal(args, root, scenes, tasks):
+def formal(args, root, scenes, tasks, registered_commit, prior_seconds):
     root.mkdir(exist_ok=True)
     pool_file=root/"train_pool.json"
     same_or_save(pool_file,dict(seed=123,tasks=tasks))
-    same_or_save(root/"registration.json",dict(pool_sha256=digest(pool_file),source_commit=head(),initial=INITIAL,
+    same_or_save(root/"registration.json",dict(pool_sha256=digest(pool_file),source_commit=registered_commit,initial=INITIAL,
                  steps=STEPS,group=4,batch=4,beta=BETA,clip=CLIP,tis_max_ratio=TIS_MAX_RATIO,**ROLLOUT,
                  evaluation_adapter_mode="unmerged",sampling={**SAMPLER,"presence_penalty":1.5},
                  learning_rates=[learning_rate(i) for i in range(1,STEPS+1)]))
@@ -174,10 +174,10 @@ def formal(args, root, scenes, tasks):
             groups,elapsed=saved["groups"],saved["seconds"]
             require(all(digest(Path(s["requests"]))==s["requests_sha256"] for g in groups for s in g),"Replay log changed")
         else:
-            groups,elapsed=sample(args,folder,scenes,batch,current,f"r2-{i}")
+            groups,elapsed=sample(args,folder,scenes,batch,current,f"r2-{i}",prior_seconds.get(folder.name,0.))
         metrics=measured_step(args,root,current,groups,step+1)
         step+=int(metrics["effective_update"])
-        row=dict(batch=i,step=step,tasks=[t["task"] for t in batch],step_rollout_seconds=elapsed,
+        row=dict(batch=i,step=step,source_commit=head(),tasks=[t["task"] for t in batch],step_rollout_seconds=elapsed,
                  sampling_sha256=digest(receipt),**metrics)
         history.append(row)
         tmp=log.with_suffix(".tmp")
@@ -204,7 +204,17 @@ def main():
         verify_source()
         require(args.resume or not (out/"source.json").exists(),"Use --resume for an existing campaign")
         require(digest(args.adapter/WEIGHTS)==INITIAL, "R0 epoch-3 checkpoint differs")
-        same_or_save(out/"source.json",dict(commit=head(),adapter=INITIAL,pack=digest(args.pack/"manifest.json"),
+        registered_commit = head()
+        prior_seconds = {}
+        receipt = out/"resumes"/f"{registered_commit}.json"
+        if args.resume and receipt.exists():
+            repair = read_json(receipt)
+            require(repair["source_sha256"] == digest(out/"source.json") and
+                    repair["registration_sha256"] == digest(out/"grpo-v1/registration.json"),
+                    "Resume receipt differs from the frozen campaign")
+            registered_commit = read_json(out/"source.json")["commit"]
+            prior_seconds = repair["prior_rollout_seconds"]
+        same_or_save(out/"source.json",dict(commit=registered_commit,adapter=INITIAL,pack=digest(args.pack/"manifest.json"),
                                             mode="M1",rollout=ROLLOUT["adapter_mode"],**ROLLOUT,
                                             tis_max_ratio=TIS_MAX_RATIO,workers=4))
         try:
@@ -213,7 +223,7 @@ def main():
             r1=out/"grpo-smoke-v1"
             result=read_json(r1/"result.json") if (r1/"result.json").exists() else smoke(args,r1,scenes,tasks)
             if result["passed"]:
-                status=formal(args,out/"grpo-v1",scenes,tasks)
+                status=formal(args,out/"grpo-v1",scenes,tasks,registered_commit,prior_seconds)
                 save_json(out/"result.json",dict(stage="R2",**status))
             else:
                 save_json(out/"result.json",dict(stage="R1",passed=False,failed=[k for k,v in result["gates"].items() if not v]))

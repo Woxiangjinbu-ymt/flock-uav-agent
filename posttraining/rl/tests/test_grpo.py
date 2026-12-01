@@ -6,7 +6,7 @@ import torch
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from posttraining.inference.cuda import TransformersModel
-from posttraining.rl.demo import SAMPLER, initial_state
+from posttraining.rl.demo import SAMPLER, initial_state, thinking_tokens
 from posttraining.rl.objective import action_logps, adapter_parameters, terms
 from posttraining.rl.r0_merge_audit import cache_lora_bf16
 from posttraining.rl.pool import plan_for, train_scenes
@@ -64,6 +64,12 @@ def test_cached_lora_preserves_unmerged_logits():
     factors = [p for name,p in model.named_parameters() if name.endswith((".lora_A", ".lora_B"))]
     assert 2*count == len(factors) > 0
     assert all(p.dtype == torch.bfloat16 and not p.requires_grad for p in factors)
+
+
+def test_truncated_thinking_count_uses_generated_tokens():
+    assert thinking_tokens({"reasoning_tokens": None, "generated_ids": [10] * 4096}) == 4096
+    assert thinking_tokens({"reasoning_tokens": None, "generated_ids": [10, 248069, 11]}) == 1
+    assert thinking_tokens({"reasoning_tokens": 0, "generated_ids": [10]}) == 0
 
 
 def test_tis_caps_negative_advantage_and_preserves_raw_diagnostics():
