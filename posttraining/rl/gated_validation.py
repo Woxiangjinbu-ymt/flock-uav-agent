@@ -1,4 +1,4 @@
-"""Evaluate the final R2 policy with the original SFT v3 runtime and frozen internal waves."""
+"""Evaluate the final R2 policy with the original SFT v3 runtime and frozen A60 wave."""
 
 import argparse
 import fcntl
@@ -14,11 +14,12 @@ from posttraining.sft.v2.data import digest, exclusive, head, require, verify_so
 from runtime import executor as rt, student_validation_v2 as validation
 from runtime.student_validation import deployment_packages, same_or_save
 
+from .r0_report import collect
+
 EVALUATOR = "f958b4ab4d78e43af54938b4b8bc966f5c73a279"
 PLAN = "7593eeedd57cf0141854e79d31527f865f22f2b0be3892be3a6b1e0371764407"
 BASELINE = "b9132eea6c2a6dbe5fcedc795f7b7e8529dc485158e9248fb62dcae15e68181d"
 ENVIRONMENT = "85978f7cd72ec8317ee68c2a1c600c78e952fbb9a73229b141abc7a1b9148ddd"
-GAIN = 3
 
 
 def terminal(training):
@@ -90,15 +91,13 @@ def run(training, baseline, out, lock):
     require(head() == EVALUATOR and digest(base/"plan.json") == PLAN and digest(baseline/"final.json") == BASELINE
             and digest(base/"unmerged-environment.json") == ENVIRONMENT, "Frozen SFT v3 baseline differs")
     baseline_final = rt.read_json(baseline/"final.json")
-    def reference(wave):
-        f = base/"epoch-3"/f"wave-{wave}"/"result.json"
-        require(digest(f) == baseline_final["waves"][wave-1]["result_sha256"], "Baseline wave changed")
-        return rt.read_json(f)
-    a60 = reference(3)
+    wave = base/"epoch-3/wave-3/result.json"
+    require(digest(wave) == baseline_final["waves"][2]["result_sha256"], "Baseline wave changed")
+    a60 = rt.read_json(wave)
     require(a60["passed"] == 26 and len(a60["rows"]) == 60, "Unexpected SFT v3 A60 score")
     same_or_save(out/"queue.json", dict(training=str(training), registration=digest(training/"grpo-v1/registration.json"),
                  checkpoint="last_effective", evaluator=head(), driver_sha256=digest(Path(__file__)), adapter_mode="unmerged",
-                 wave_order=[3,1,2], a60_baseline=26, minimum_gain=GAIN, threshold=26+GAIN, baseline_final_sha256=BASELINE))
+                 wave_order=[3], a60_baseline=26, baseline_final_sha256=BASELINE))
     print("Waiting for R2 completion or a registered early stop", flush=True)
     while (state := terminal(training)) is None:
         time.sleep(60)
@@ -110,12 +109,12 @@ def run(training, baseline, out, lock):
         stage = out/"validation"
         (stage/"scenes").mkdir(parents=True, exist_ok=True)
         plan = rt.read_json(base/"plan.json")
-        plan.update(name="flockcue-grpo-v1-final-180", selection={"checkpoint":arm, "wave_order":[3,1,2], "minimum_gain":GAIN})
+        plan.update(name="flockcue-grpo-v1-final-a60", selection={"checkpoint":arm, "wave_order":[3]})
         plan["student"]["sft_weights_sha256"] = weight
         same_or_save(stage/"plan.json", plan)
         link(out/arm, ckpt)
         link(out/"benchmark.json", baseline/"benchmark.json")
-        for scene in plan["sessions"]:
+        for scene in plan["sessions"][6:9]:
             src = base/"scenes"/scene["file"]
             require(digest(src) == scene["sha256"], "Frozen validation scene changed")
             link(stage/"scenes"/scene["file"], src)
@@ -128,24 +127,19 @@ def run(training, baseline, out, lock):
         same_or_save(stage/"unmerged-environment.json", env)
         rt.use_stage(stage)
         from posttraining.sft.v2.acceptance import idle_gpu
-        def wave(i):
-            idle_gpu(env["machine"])
-            print(f"Running {arm}, wave {i}", flush=True)
-            return validation.run_wave(out, plan, arm, i, Path(os.environ["FLOCKCUE_MODEL"]), env,
-                                       validation.wave_identity(out, arm, i), idle_gpu)
-        third = wave(3)
-        gate = paired_wave(a60, third)
-        promoted = gate["net"] >= GAIN
-        result = dict(checkpoint=arm, weights_sha256=weight, a60=gate, promoted=promoted, tasks=60, passed=third["passed"])
+        idle_gpu(env["machine"])
+        print(f"Running {arm}, A60 (wave 3)", flush=True)
+        candidate = validation.run_wave(out, plan, arm, 3, Path(os.environ["FLOCKCUE_MODEL"]), env,
+                                        validation.wave_identity(out, arm, 3), idle_gpu)
+        score = paired_wave(a60, candidate)
+        baseline_stats, before = collect(wave.parent)
+        candidate_stats, after = collect(stage/arm/"wave-3")
+        require(list(before) == list(after), "Paired diagnostic order differs")
+        pairs = [dict(scene=s, task=t, sft=before[s,t], grpo=after[s,t]) for s,t in before]
+        same_or_save(out/"task-pairs.json", pairs)
+        result = dict(checkpoint=arm, weights_sha256=weight, a60=score, tasks=60, passed=score["passed"],
+                      sft=baseline_stats, grpo=candidate_stats, pairs_sha256=digest(out/"task-pairs.json"))
         same_or_save(out/"a60.json", result)
-        if promoted:
-            first, second = wave(1), wave(2)
-            candidates = first["rows"] + second["rows"] + third["rows"]
-            refs = reference(1)["rows"] + reference(2)["rows"] + a60["rows"]
-            pairs, summary = validation.paired(refs, candidates)
-            same_or_save(out/"paired-180.json", pairs)
-            result.update(tasks=len(pairs), passed=sum(r["selected"] for r in pairs), baseline=baseline_final["passed"],
-                          comparison=summary)
         same_or_save(out/"result.json", result)
         print(json.dumps(result), flush=True)
 

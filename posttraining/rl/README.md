@@ -8,4 +8,4 @@ R1 与 R2 从 SFT v3 epoch-3 起步，训练器在独立仿真中采样和评分
 
 Linux 上可用 `python -m posttraining.rl.supervise RUN_DIR TRAINER_PID` 接管一次已启动的 R2 运行。守护进程等待指定训练进程退出。批次尚未开始采样或已写入完整采样回执时，异常退出可触发该批一次 `run.sh --resume`。完成、早停、已记录的异常及缺少整批回执的已派发轨迹会保留现场；原因见运行目录的 `supervisor.jsonl`。计划停机时先在运行目录创建 `supervisor.pause`，然后停止训练进程。
 
-R2 完成或按规则早停后，`gated_validation.py` 从训练记录选择最后一次有效更新，使用原 SFT v3 评测提交 `f958b4ab`、未合并 FP32 LoRA 和冻结题序。它先跑第 3 波 A60 并写入 `a60.json`。SFT v3 同题基线为 26/60，达到 29/60 时同一检查点继续第 1、2 波，并在 `result.json` 汇总 180 题及逐题配对统计。评测队列在 R2 终态后才申请 GPU 锁。
+R2 完成或按规则早停后，`gated_validation.py` 从训练记录选择最后一次有效更新，使用原 SFT v3 评测提交 `f958b4ab`、未合并 FP32 LoRA 和冻结题序。本轮仅运行第 3 波 A60，将 60 题通过数及相对 SFT v3（26/60）的新增、退步与净变化写入 `a60.json` 和 `result.json` 后结束。`task-pairs.json` 保留逐题的正式与仿真通过标记、通过的叶检查数、超时和失败原因。评测队列在 R2 终态后才申请 GPU 锁。
